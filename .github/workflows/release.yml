@@ -4,128 +4,380 @@ on:
   push:
     tags:
       - "v*"
-
-  workflow_run:
-    workflows: ["Rust"] 
-    types:
-      - completed
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional release tag (e.g. v0.4.0) to publish a GitHub Release; leave blank to build downloadable workflow artifacts only"
+        required: false
+        default: ""
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as prerelease"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  build:
-    name: Build & Release Sekrets
+  linux-x86_64:
+    name: Build Linux x86_64 Release
     runs-on: ubuntu-latest
-    
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      - name: Install Rust
+      - name: Install Rust (Stable)
         uses: dtolnay/rust-toolchain@stable
 
-      # Cache step for Cargo dependencies, binaries, and build artifacts
-      - name: Cache Cargo Dependencies, Binaries, and Build Artifacts
-        uses: actions/cache@v3
+      - name: Cache Cargo Dependencies, Binaries & Target
+        uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             ~/.cargo/bin
             target
-          key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          key: release-linux-x86_64-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            cargo-${{ runner.os }}-
+            release-linux-x86_64-
+
+      - name: Determine Version
+        id: version
+        run: |
+          TAG_INPUT="${{ inputs.release_tag }}"
+          REF_TARGET="${TAG_INPUT:-${GITHUB_REF_NAME}}"
+          case "${REF_TARGET}" in
+            v*) LIB_VERSION="${REF_TARGET#v}" ;;
+            *)  LIB_VERSION=$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' crates/sekrets-cli/Cargo.toml) ;;
+          esac
+          echo "version=${LIB_VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Install `cargo-deb`
         run: |
-          if ! command -v cargo-deb &> /dev/null; then
-            cargo install cargo-deb
+          if ! command -v cargo-deb >/dev/null 2>&1; then
+            cargo install cargo-deb --locked
           fi
 
-      # Extract version without leading 'v'
-      - name: Extract and Format Version
-        run: echo "LIB_VERSION=$(echo $GITHUB_REF_NAME | sed -E 's/^v//')" >> $GITHUB_ENV
-
-      # Get the previous tag for comparison
-      - name: Find Previous Tag
-        id: prev_tag
-        run: echo "PREV_TAG=$(git describe --tags --abbrev=0 $(git rev-list --tags --skip=1 --max-count=1))" >> $GITHUB_ENV
-
-      - name: Find Source Branch
-        id: branch
+      - name: Install `appimagetool`
         run: |
-          BRANCH_NAME=$(git branch -r --contains $GITHUB_SHA | grep -v 'HEAD' | head -n 1 | awk '{print $1}' | sed 's/origin\///')
-          echo "BRANCH_NAME=$BRANCH_NAME" >> $GITHUB_ENV
+          curl -fsSL -o /tmp/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool
+          sudo mv /tmp/appimagetool /usr/local/bin/appimagetool
 
-      # Generate the changelog (commit messages between tags)
+      - name: Build Release Workspace
+        run: cargo build --release --workspace --locked
+
+      - name: Build Debian Packages (CLI & GUI)
+        run: |
+          cargo deb -p sekrets-cli --no-build --deb-version "${{ steps.version.outputs.version }}"
+          cargo deb -p sekrets-gui --no-build --deb-version "${{ steps.version.outputs.version }}"
+
+      - name: Build AppImage
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: ./scripts/build-appimage.sh --binary target/release/sekrets-gui --version "${{ steps.version.outputs.version }}"
+
+      - name: Package Tarballs
+        run: |
+          mkdir -p staging/assets/linux staging/assets/icons staging/scripts
+          cp target/release/sekrets target/release/sekrets-gui README.md staging/
+          cp assets/linux/sekrets-gui.desktop staging/assets/linux/
+          cp assets/icons/sekrets.svg assets/icons/sekrets-64.png assets/icons/sekrets-256.png assets/icons/sekrets-512.png staging/assets/icons/
+          cp scripts/install.sh scripts/uninstall.sh staging/scripts/
+          tar -C staging -czvf sekrets-linux-x86_64.tar.gz .
+          cp sekrets-linux-x86_64.tar.gz sekrets-linux.tar.gz
+
+      - name: Upload Linux x86_64 Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: artifacts-linux-x86_64
+          path: |
+            target/debian/*.deb
+            target/appimage/*.AppImage
+            sekrets-linux-x86_64.tar.gz
+            sekrets-linux.tar.gz
+
+  linux-aarch64:
+    name: Build Linux aarch64 Release
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust (Stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo Dependencies, Binaries & Target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin
+            target
+          key: release-linux-aarch64-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            release-linux-aarch64-
+
+      - name: Determine Version
+        id: version
+        run: |
+          TAG_INPUT="${{ inputs.release_tag }}"
+          REF_TARGET="${TAG_INPUT:-${GITHUB_REF_NAME}}"
+          case "${REF_TARGET}" in
+            v*) LIB_VERSION="${REF_TARGET#v}" ;;
+            *)  LIB_VERSION=$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' crates/sekrets-cli/Cargo.toml) ;;
+          esac
+          echo "version=${LIB_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Install `cargo-deb`
+        run: |
+          if ! command -v cargo-deb >/dev/null 2>&1; then
+            cargo install cargo-deb --locked
+          fi
+
+      - name: Build Release Workspace
+        run: cargo build --release --workspace --locked
+
+      - name: Build Debian Packages (arm64 CLI & GUI)
+        run: |
+          cargo deb -p sekrets-cli --no-build --deb-version "${{ steps.version.outputs.version }}"
+          cargo deb -p sekrets-gui --no-build --deb-version "${{ steps.version.outputs.version }}"
+
+      - name: Package arm64 Tarball
+        run: |
+          mkdir -p staging/assets/linux staging/assets/icons staging/scripts
+          cp target/release/sekrets target/release/sekrets-gui README.md staging/
+          cp assets/linux/sekrets-gui.desktop staging/assets/linux/
+          cp assets/icons/sekrets.svg assets/icons/sekrets-64.png assets/icons/sekrets-256.png assets/icons/sekrets-512.png staging/assets/icons/
+          cp scripts/install.sh scripts/uninstall.sh staging/scripts/
+          tar -C staging -czvf sekrets-linux-aarch64.tar.gz .
+
+      - name: Upload Linux aarch64 Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: artifacts-linux-aarch64
+          path: |
+            target/debian/*.deb
+            sekrets-linux-aarch64.tar.gz
+
+  macos:
+    name: Build macOS Release (arm64, x86_64 & Universal DMG)
+    runs-on: macos-14
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust (Stable with Universal Targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - name: Cache Cargo Dependencies & Target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: release-macos-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            release-macos-
+
+      - name: Determine Version
+        id: version
+        run: |
+          TAG_INPUT="${{ inputs.release_tag }}"
+          REF_TARGET="${TAG_INPUT:-${GITHUB_REF_NAME}}"
+          case "${REF_TARGET}" in
+            v*) LIB_VERSION="${REF_TARGET#v}" ;;
+            *)  LIB_VERSION=$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' crates/sekrets-cli/Cargo.toml) ;;
+          esac
+          echo "version=${LIB_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Build macOS arm64 & x86_64 Targets
+        run: |
+          cargo build --release --workspace --locked --target aarch64-apple-darwin
+          cargo build --release --workspace --locked --target x86_64-apple-darwin
+
+      - name: Package Per-Architecture & Universal Tarballs
+        run: |
+          mkdir -p staging-arm64/scripts staging-x86_64/scripts staging-universal/scripts target/universal
+          cp target/aarch64-apple-darwin/release/sekrets target/aarch64-apple-darwin/release/sekrets-gui README.md staging-arm64/
+          cp scripts/install.sh scripts/uninstall.sh staging-arm64/scripts/
+          tar -C staging-arm64 -czvf sekrets-macos-aarch64.tar.gz .
+
+          cp target/x86_64-apple-darwin/release/sekrets target/x86_64-apple-darwin/release/sekrets-gui README.md staging-x86_64/
+          cp scripts/install.sh scripts/uninstall.sh staging-x86_64/scripts/
+          tar -C staging-x86_64 -czvf sekrets-macos-x86_64.tar.gz .
+
+          lipo -create \
+            target/aarch64-apple-darwin/release/sekrets \
+            target/x86_64-apple-darwin/release/sekrets \
+            -output target/universal/sekrets
+          lipo -create \
+            target/aarch64-apple-darwin/release/sekrets-gui \
+            target/x86_64-apple-darwin/release/sekrets-gui \
+            -output target/universal/sekrets-gui
+
+          cp target/universal/sekrets target/universal/sekrets-gui README.md staging-universal/
+          cp scripts/install.sh scripts/uninstall.sh staging-universal/scripts/
+          tar -C staging-universal -czvf sekrets-macos.tar.gz .
+
+      - name: Build Universal macOS DMG (Includes Clickable Uninstaller)
+        run: |
+          ./scripts/build-macos-bundle.sh \
+            --binary target/universal/sekrets-gui \
+            --version "${{ steps.version.outputs.version }}" \
+            --arch universal \
+            --dmg
+
+      - name: Upload macOS Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: artifacts-macos
+          path: |
+            sekrets-macos-aarch64.tar.gz
+            sekrets-macos-x86_64.tar.gz
+            sekrets-macos.tar.gz
+            target/macos/*.dmg
+
+  release:
+    name: Publish Mac & Linux Release
+    runs-on: ubuntu-latest
+    needs: [linux-x86_64, linux-aarch64, macos]
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Extract Release Tag, Version & Previous Tag
+        run: |
+          TAG_INPUT="${{ inputs.release_tag }}"
+          if [ -n "$TAG_INPUT" ]; then
+            TARGET_TAG="$TAG_INPUT"
+          elif [ "${GITHUB_REF#refs/tags/}" != "$GITHUB_REF" ]; then
+            TARGET_TAG="${GITHUB_REF_NAME}"
+          else
+            TARGET_TAG=""
+          fi
+
+          if [ -n "$TARGET_TAG" ]; then
+            LIB_VERSION="${TARGET_TAG#v}"
+          else
+            LIB_VERSION=$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' crates/sekrets-cli/Cargo.toml)
+          fi
+
+          echo "TARGET_TAG=${TARGET_TAG}" >> "$GITHUB_ENV"
+          echo "LIB_VERSION=${LIB_VERSION}" >> "$GITHUB_ENV"
+
+          PREV_REV=$(git rev-list --tags --skip=1 --max-count=1 || true)
+          if [ -n "$PREV_REV" ]; then
+            PREV_TAG=$(git describe --tags --abbrev=0 "$PREV_REV" 2>/dev/null || true)
+          else
+            PREV_TAG=""
+          fi
+          echo "PREV_TAG=${PREV_TAG}" >> "$GITHUB_ENV"
+
+          BRANCH_NAME=$(git branch -r --contains "$GITHUB_SHA" | grep -v 'HEAD' | head -n 1 | awk '{print $1}' | sed 's/origin\///' || true)
+          echo "BRANCH_NAME=${BRANCH_NAME:-main}" >> "$GITHUB_ENV"
+
       - name: Generate Changelog
-        id: changelog
         run: |
           if [ -z "$PREV_TAG" ]; then
-            CHANGELOG=$(git log --pretty=format:'- %s' $(git rev-list --max-parents=0 HEAD)..HEAD | sed ':a;N;$!ba;s/\n/\\n/g')
+            CHANGELOG=$(git log --pretty=format:'- %s' --max-count=50 HEAD)
+            COMPARE_LINE=""
           else
-            CHANGELOG=$(git log --pretty=format:'- %s' $PREV_TAG..HEAD | sed ':a;N;$!ba;s/\n/\\n/g')
+            CHANGELOG=$(git log --pretty=format:'- %s' "${PREV_TAG}..HEAD")
+            if [ -n "$TARGET_TAG" ]; then
+              COMPARE_LINE="[View Diff](https://github.com/ishtiaque05/sekrets/compare/${PREV_TAG}...${TARGET_TAG})"
+            else
+              COMPARE_LINE=""
+            fi
           fi
-          echo "CHANGELOG<<EOF" >> $GITHUB_ENV
-          echo -e "$CHANGELOG" >> $GITHUB_ENV
-          echo "EOF" >> $GITHUB_ENV
+          {
+            echo "CHANGELOG<<EOF"
+            printf '%s\n' "$CHANGELOG"
+            echo "EOF"
+            echo "COMPARE_LINE=${COMPARE_LINE}"
+          } >> "$GITHUB_ENV"
 
-      - name: Build Debian Package (CLI)
-        run: cargo deb -p sekrets-cli --deb-version "$LIB_VERSION"
+      - name: Download All Parallel Build Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
 
-      - name: Build Debian Package (GUI)
-        run: cargo deb -p sekrets-gui --deb-version "$LIB_VERSION"
-
-      - name: Build Release Binaries
-        run: cargo build --release
-
-      - name: Package Release Files
+      - name: Include Standalone Install & Uninstall Scripts + Checksums
         run: |
-          mkdir sekrets-release
-          cp target/release/sekrets sekrets-release/
-          cp target/release/sekrets-gui sekrets-release/
-          cp Makefile sekrets-release/
-          cd sekrets-release
-          tar -czvf sekrets-linux.tar.gz sekrets sekrets-gui Makefile
-          mv sekrets-linux.tar.gz ../
+          cp scripts/install.sh release-assets/install.sh
+          cp scripts/uninstall.sh release-assets/uninstall.sh
+          cd release-assets
+          : > SHA256SUMS.txt
+          for f in *; do
+            if [ -f "$f" ] && [ "$f" != "SHA256SUMS.txt" ]; then
+              sha256sum "$f" >> SHA256SUMS.txt
+            fi
+          done
+          cat SHA256SUMS.txt
 
-      - name: Create GitHub Release
-        env:
-          LIB_VERSION: ${{ env.LIB_VERSION }}
-          PREV_TAG: ${{ env.PREV_TAG }}
-          CHANGELOG: ${{ env.CHANGELOG }}
+      - name: Upload Consolidated Downloadable Release Bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: sekrets-release-assets
+          path: release-assets/*
+
+      - name: Publish GitHub Release
+        if: env.TARGET_TAG != ''
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            sekrets-linux.tar.gz
-            target/debian/*.deb
+          files: release-assets/*
           token: ${{ secrets.GITHUB_TOKEN }}
-          tag_name: ${{ github.ref_name }}
+          tag_name: ${{ env.TARGET_TAG }}
           name: "Sekrets ${{ env.LIB_VERSION }}"
+          prerelease: ${{ inputs.prerelease || false }}
           body: |
-            🚀 **New release of Sekrets ${{ env.LIB_VERSION }}**! 
+            **Sekrets ${{ env.LIB_VERSION }}** — Quantum-Hardened v2 encryption with automatic v1 `.enc` compatibility.
 
-            ### 🌿 Release Branch:
-            This release was tagged from the **`${{ env.BRANCH_NAME }}`** branch.
+            ### Release Branch
+            Built from **`${{ env.BRANCH_NAME }}`**.
 
-            ### 🔄 Changes:
+            ### Changes
             ${{ env.CHANGELOG }}
 
-            ### 🔍 Compare Changes:
-            [View Diff](https://github.com/ishtiaque05/sekrets/compare/${{ env.PREV_TAG }}...${{ github.ref_name }})
-            
-            ### 📥 Manual Install:
+            ${{ env.COMPARE_LINE }}
+
+            ### macOS — Click to Download, Install & Uninstall
+            - **Download:** Click [`Sekrets-${{ env.LIB_VERSION }}-universal.dmg`](https://github.com/ishtiaque05/sekrets/releases/download/${{ env.TARGET_TAG }}/Sekrets-${{ env.LIB_VERSION }}-universal.dmg) below (Apple Silicon + Intel).
+            - **Install:** Open the `.dmg` and drag **Sekrets.app** into **Applications**.
+            - **Uninstall:** Double-click **Uninstall Sekrets.command** inside the `.dmg`, drag **Sekrets.app** to Trash, or run:
+              ```sh
+              curl -fsSL https://github.com/ishtiaque05/sekrets/releases/download/${{ env.TARGET_TAG }}/uninstall.sh | sh
+              ```
+
+            ### Linux — Click to Download, Install & Uninstall
+            - **Debian / Ubuntu (`.deb`):** Click to download `sekrets_${{ env.LIB_VERSION }}_amd64.deb` and `sekrets-gui_${{ env.LIB_VERSION }}_amd64.deb` (or `*_arm64.deb`), then install or uninstall:
+              ```sh
+              sudo apt install ./sekrets_${{ env.LIB_VERSION }}_amd64.deb ./sekrets-gui_${{ env.LIB_VERSION }}_amd64.deb
+              # Uninstall (preserves ~/.local/share/sekrets):
+              sudo apt remove sekrets sekrets-gui
+              ```
+            - **AppImage (`x86_64`):** Click to download `sekrets-gui-${{ env.LIB_VERSION }}-x86_64.AppImage`, make executable, and run (delete file to uninstall).
+            - **Universal CLI + GUI Installer / Uninstaller (No `sudo`):**
+              ```sh
+              # Install
+              curl -fsSL https://github.com/ishtiaque05/sekrets/releases/download/${{ env.TARGET_TAG }}/install.sh | sh
+              # Uninstall (preserves vault)
+              curl -fsSL https://github.com/ishtiaque05/sekrets/releases/download/${{ env.TARGET_TAG }}/uninstall.sh | sh
+              ```
+
+            ### Verify Downloads
             ```sh
-            # CLI
-            wget https://github.com/ishtiaque05/sekrets/releases/download/${{ github.ref_name }}/sekrets_${{ env.LIB_VERSION }}_amd64.deb
-            sudo dpkg -i sekrets_${{ env.LIB_VERSION }}_amd64.deb
-
-            # Desktop GUI
-            wget https://github.com/ishtiaque05/sekrets/releases/download/${{ github.ref_name }}/sekrets-gui_${{ env.LIB_VERSION }}_amd64.deb
-            sudo dpkg -i sekrets-gui_${{ env.LIB_VERSION }}_amd64.deb
+            sha256sum -c SHA256SUMS.txt --ignore-missing
             ```
-

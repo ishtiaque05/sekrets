@@ -98,3 +98,30 @@ fn test_format_ts_local_returns_readable_string() {
     // Should not be empty and should not be raw UTC format
     expect_that!(local_ts.is_empty(), eq(false));
 }
+
+#[googletest::test]
+fn test_age_and_change_count_helpers() {
+    let mut cred = Credential::new("github".into(), "foo".into(), "p1".into());
+    expect_that!(cred.change_count(), eq(0));
+    expect_that!(cred.age_days(), some(eq(0)));
+    expect_that!(cred.format_relative_age(), eq("Just now"));
+
+    cred.update_pass("p2".into());
+    expect_that!(cred.change_count(), eq(1));
+    expect_that!(cred.history[0].format_relative_age(), eq("Just now"));
+}
+
+#[googletest::test]
+fn test_debug_redacts_credential_and_history_passwords() {
+    let mut cred = Credential::new("github".into(), "foo".into(), "my-secret-pw".into());
+    cred.update_pass("newer-secret-pw".into());
+
+    let debug_str = format!("{:?}", cred);
+    expect_that!(debug_str, not(contains_substring("my-secret-pw")));
+    expect_that!(debug_str, not(contains_substring("newer-secret-pw")));
+    expect_that!(debug_str, contains_substring("[REDACTED]"));
+
+    let hist_debug = format!("{:?}", cred.history[0]);
+    expect_that!(hist_debug, not(contains_substring("my-secret-pw")));
+    expect_that!(hist_debug, contains_substring("[REDACTED]"));
+}

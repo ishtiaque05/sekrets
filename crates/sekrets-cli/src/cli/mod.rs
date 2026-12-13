@@ -4,11 +4,11 @@ use anyhow::Result;
 pub mod commands;
 
 #[derive(Parser)]
-#[command(author, version, about)]
+#[command(author, version, about, args_conflicts_with_subcommands = true)]
 #[cfg_attr(test, derive(Debug))]
 pub struct Cli {
     /// Update sekrets to the latest version
-    #[arg(long = "update", default_value_t = false)]
+    #[arg(long = "update", exclusive = true)]
     update: bool,
 
     #[command(subcommand)]
@@ -81,31 +81,47 @@ pub enum Commands {
         output: String,
     },
 
-    /// Import an encrypted file as the active sekrets file
+    /// Import an encrypted file into the active sekrets vault
     Import {
         /// Path to the .enc file to import
         #[arg(short, long)]
         file: String,
+
+        /// Merge imported credentials into the existing vault without overwriting matches
+        #[arg(long, default_value_t = false)]
+        merge: bool,
+    },
+
+    /// Safely migrate an older v1 / flat-text vault (or .enc file) to Quantum-Hardened v2 JSONL with a backup snapshot
+    Migrate {
+        /// Optional external .enc file to migrate and merge into the active vault (or initialize if none exists)
+        #[arg(short, long)]
+        file: Option<String>,
     },
 
     /// Manage file-level versions
     Version {
         /// List all stored versions
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, conflicts_with = "switch")]
         list: bool,
 
         /// Switch to a specific version number
-        #[arg(long)]
+        #[arg(long, conflicts_with = "list")]
         switch: Option<usize>,
     },
 }
 
 pub fn run(cli: Cli) -> Result<()> {
-    sekrets_core::helpers::directories::ensure_dirs()?;
-
     if cli.update {
+        if cli.command.is_some() {
+            return Err(anyhow::anyhow!(
+                "--update cannot be combined with a subcommand"
+            ));
+        }
         return commands::self_update::handle_self_update();
     }
+
+    sekrets_core::helpers::directories::ensure_dirs()?;
 
     match cli.command {
         Some(cmd) => commands::handle_command(cmd),

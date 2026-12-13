@@ -1,3 +1,13 @@
 [workspace]
-members = ["crates/sekrets-core", "crates/sekrets-cli", "crates/sekrets-gui"]
+members = [
+    "crates/sekrets-core",
+    "crates/sekrets-cli",
+    "crates/sekrets-gui",
+    "crates/sekrets-ffi",
+]
 resolver = "2"
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1

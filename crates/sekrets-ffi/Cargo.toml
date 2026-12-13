@@ -1,0 +1,29 @@
+[package]
+name = "sekrets-ffi"
+version = "0.3.1"
+edition = "2021"
+license = "MIT"
+authors = ["Syed Ishtiaque Ahmad <ishtiaque05@gmail.com>"]
+description = "UniFFI bindings for native Android and iOS Sekrets apps"
+
+[lib]
+crate-type = ["cdylib", "staticlib", "lib"]
+name = "sekrets_ffi"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen-cli"]
+
+[features]
+bindgen-cli = ["uniffi/cli"]
+
+[dependencies]
+sekrets-core = { path = "../sekrets-core" }
+uniffi = "0.33"
+thiserror = "2.0.11"
+zeroize = "1.8"
+
+[dev-dependencies]
+sekrets-core = { path = "../sekrets-core", features = ["test-utils"] }
+tempfile = "3.5"

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Sekrets
+GenericName=Password Manager
+Comment=Quantum-hardened local password manager
+Exec=sekrets-gui
+Icon=sekrets-gui
+Terminal=false
+Categories=Utility;Security;
+Keywords=password;vault;secrets;encryption;security;
+StartupNotify=true
+StartupWMClass=sekrets-gui

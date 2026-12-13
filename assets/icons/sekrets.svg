@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Sekrets icon">
+  <rect x="16" y="16" width="480" height="480" rx="108" ry="108" fill="#14161B" stroke="#2B313C" stroke-width="8"/>
+  <path d="M 256 96 L 374 136 L 374 246 C 374 330 320 386 256 416 C 192 386 138 330 138 246 L 138 136 Z"
+        fill="#4FD6C0" fill-opacity="0.07"
+        stroke="#4FD6C0" stroke-width="24" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M 256 196
+           A 30 30 0 1 1 241.5 252.3
+           L 234 318
+           A 6 6 0 0 0 240 324
+           L 272 324
+           A 6 6 0 0 0 278 318
+           L 270.5 252.3
+           A 30 30 0 0 1 256 196 Z"
+        fill="#4FD6C0"/>
+</svg>

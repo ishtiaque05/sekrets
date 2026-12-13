@@ -1,7 +1,11 @@
 use anyhow::Result;
+use sekrets_core::analyze_password;
+use zeroize::Zeroizing;
 
-use crate::interactive::prompt_user_password;
-use sekrets_core::secrets::credential_manager::CredentialManager;
+use crate::{
+    cli::commands::util::{check_and_migrate, open_credential_manager},
+    interactive::try_prompt_user_password,
+};
 
 pub fn handle_decrypt(accounts: &[String], usernames: &[String], history: bool) -> Result<()> {
     if usernames.is_empty() {
@@ -24,10 +28,10 @@ pub fn print_credentials(
     usernames: Vec<Option<String>>,
     show_history: bool,
 ) -> Result<()> {
-    let master_pass = prompt_user_password();
-    let cred_manager = CredentialManager::new(master_pass)?;
+    let master_pass = Zeroizing::new(try_prompt_user_password()?);
+    let cred_manager = open_credential_manager(&master_pass)?;
 
-    crate::cli::commands::util::check_and_migrate(&cred_manager)?;
+    check_and_migrate(&cred_manager)?;
 
     for (account, username) in accounts.iter().zip(usernames.iter()) {
         match cred_manager.find_any_creds_with(username.clone(), account.to_string()) {
@@ -39,7 +43,14 @@ pub fn print_credentials(
                     );
 
                     if show_history {
-                        println!("  current:  ********     ({})", cred.format_ts_local());
+                        let analysis =
+                            analyze_password(&cred.password, &[&cred.account, &cred.username]);
+                        println!(
+                            "  current:  ********     ({}) [{} | {}]",
+                            cred.format_ts_local(),
+                            analysis.label,
+                            cred.format_relative_age()
+                        );
                         for (i, entry) in cred.history.iter().enumerate() {
                             println!(
                                 "  v{}:       ********     ({})",

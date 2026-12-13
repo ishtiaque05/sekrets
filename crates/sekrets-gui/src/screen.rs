@@ -1,271 +1,119 @@
-use std::path::PathBuf;
-use std::time::Instant;
+//! Application state machine, keyboard shortcuts, async task orchestration, and tests.
 
-use iced::widget::{button, column, container, row, scrollable, text, text_input, Space};
-use iced::{Alignment, Element, Font, Length, Task};
-use sekrets_core::{Vault, VaultError, VersionInfo};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use crate::style;
+use iced::keyboard::key::Named;
+use iced::keyboard::{Key, Modifiers};
+use iced::widget::{column, text_input};
+use iced::{Element, Length, Task};
+use sekrets_core::encryption::encryptor::ENCRYPTED_FILENAME;
+use sekrets_core::helpers::directories::get_encrypted_file_path;
+use sekrets_core::{
+    GeneratorOptions, ImportMode, ImportSummary, PasswordGenerator, Vault, VaultError, VersionInfo,
+};
+use zeroize::{Zeroize, Zeroizing};
 
-// Exactly one `Screen` exists for the lifetime of the app (it *is* the app state), so the
-// size spread between variants costs a couple of hundred bytes once — boxing fields to
-// even it out would only add indirection and pattern-matching noise to every handler.
+use crate::style::{self, ThemeMode};
+use crate::views;
+
+/// Idle time before an active vault session automatically locks and drops secrets from memory.
+pub const AUTO_LOCK_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Delay before a password copied by Sekrets is verified and cleared from the clipboard.
+pub const CLIPBOARD_CLEAR_DELAY: Duration = Duration::from_secs(25);
+
+/// Lifetime of transient status bar toast notifications.
+pub const TOAST_DURATION: Duration = Duration::from_secs(4);
+
+/// Duration for which a `"Copied ✓"` button indicator remains visible.
+const COPY_FEEDBACK_DURATION: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HealthFilter {
+    #[default]
+    All,
+    Weak,
+    Reused,
+    Stale,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyFeedbackTarget {
+    Password,
+    Username,
+    History(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkingKind {
+    SavingCredential,
+    DeletingCredential,
+    ChangingMasterPassword,
+    SwitchingVersion,
+    ImportingVault,
+    UpgradingToV2,
+}
+
 #[allow(clippy::large_enum_variant)]
 pub enum Screen {
     Locating,
     NoVaultFound {
         path: PathBuf,
-        password: String,
-        confirm: String,
+        password: Zeroizing<String>,
+        confirm: Zeroizing<String>,
+        show_password: bool,
+        show_confirm: bool,
         error: Option<String>,
         creating: bool,
     },
-    // `path` is retained on `Locked` for future screens (e.g. displaying which
-    // vault file is being unlocked); not yet read by this task's `view()`.
-    #[allow(dead_code)]
     Locked {
         path: PathBuf,
-        password: String,
+        password: Zeroizing<String>,
+        show_password: bool,
         error: Option<VaultError>,
+        notice: Option<String>,
         unlocking: bool,
+    },
+    ImportBeforeUnlock {
+        return_to_existing_vault: bool,
+        vault_path: PathBuf,
+        source_path: String,
+        password: Zeroizing<String>,
+        show_password: bool,
+        error: Option<String>,
+        importing: bool,
+    },
+    MigrationPrompt {
+        vault: Vault,
+        vault_path: PathBuf,
+        session_password: Option<Zeroizing<String>>,
+        last_activity: Instant,
+    },
+    Migrating {
+        vault_path: PathBuf,
+        session_password: Option<Zeroizing<String>>,
+        last_activity: Instant,
     },
     Unlocked {
         vault: Vault,
+        vault_path: PathBuf,
+        session_password: Option<Zeroizing<String>>,
         view: UnlockedView,
         last_activity: Instant,
-        /// The password most recently copied to the clipboard, and when. Retained (rather
-        /// than just the timestamp) so the delayed clear can read the clipboard back and
-        /// only wipe it if the user hasn't copied something else in the meantime.
-        clipboard_copied_at: Option<(Instant, String)>,
+        upgrade_banner_dismissed: bool,
     },
-    /// Holds a decrypted `Vault`, so it carries `last_activity` and auto-locks exactly
-    /// like `Unlocked` — a user can otherwise sit on this prompt indefinitely.
-    MigrationPrompt {
-        vault: Vault,
+    /// Holds view state while an async disk/Argon2 operation holds ownership of `Vault`.
+    /// Tracks `last_activity` so auto-lock and manual lock are honored even in flight.
+    Working {
+        vault_path: PathBuf,
+        session_password: Option<Zeroizing<String>>,
         last_activity: Instant,
+        upgrade_banner_dismissed: bool,
+        op: WorkingKind,
+        view: Box<UnlockedView>,
     },
-    /// The window while the async migration is in flight. The `Vault` lives inside the
-    /// pending future rather than in the screen, but the app is still effectively unlocked,
-    /// so this screen keeps ticking and can auto-lock too (see `Message::MigrateCompleted`,
-    /// which drops the returned vault if the app locked while it was working).
-    Migrating {
-        last_activity: Instant,
-    },
-}
-
-#[allow(dead_code)]
-pub enum UnlockedView {
-    List {
-        query: String,
-    },
-    // Fully built out by Task E2 (Detail view: reveal/copy/clipboard); this task
-    // only needs the variant to exist so `CredentialSelected` can transition into it.
-    Detail {
-        key: (String, String),
-        revealed: bool,
-    },
-    // `key: None` means adding a new credential; `key: Some((account, username))`
-    // means editing that existing credential.
-    Edit {
-        key: Option<(String, String)>,
-        account: String,
-        username: String,
-        password: String,
-        error: Option<VaultError>,
-    },
-    DeleteConfirm {
-        key: (String, String),
-        error: Option<VaultError>,
-    },
-    ChangeMasterPassword {
-        new: String,
-        confirm: String,
-        error: Option<VaultError>,
-    },
-    Versions {
-        versions: Vec<VersionInfo>,
-        selected_version: Option<usize>,
-        version_password: String,
-        error: Option<VaultError>,
-    },
-}
-
-#[derive(Debug, Clone)]
-pub enum Message {
-    Located(Option<PathBuf>),
-    PasswordChanged(String),
-    UnlockSubmitted,
-    UnlockCompleted(Result<Vault, VaultError>),
-    CreatePasswordChanged(String),
-    CreateConfirmChanged(String),
-    CreateSubmitted,
-    CreateCompleted(Result<Vault, VaultError>),
-    MigrateAccepted,
-    MigrateDeclined,
-    MigrateCompleted(Vault, Result<(), VaultError>),
-    SearchChanged(String),
-    CredentialSelected(String, String),
-    RevealToggled,
-    CopyPassword(String),
-    NavigateToAdd,
-    NavigateToEdit(String, String),
-    EditAccountChanged(String),
-    EditUsernameChanged(String),
-    EditPasswordChanged(String),
-    GeneratePassword,
-    EditSubmitted,
-    DeleteRequested(String, String),
-    DeleteConfirmed,
-    DeleteCancelled,
-    NavigateToChangeMasterPassword,
-    ChangeMpNewChanged(String),
-    ChangeMpConfirmChanged(String),
-    ChangeMpSubmitted,
-    NavigateToVersions,
-    NavigateToList,
-    SwitchVersionPasswordChanged(String),
-    SwitchVersionRequested(usize),
-    SwitchVersionCompleted(Result<(), VaultError>),
-    /// Result of reading the clipboard back once the auto-clear delay elapsed.
-    /// `expected` is what this app put there; `current` is what is on the clipboard now.
-    /// They differ when the user copied something else in the meantime, in which case
-    /// nothing is wiped.
-    ClipboardCheckedForClear {
-        expected: String,
-        current: Option<String>,
-    },
-    Tick,
-}
-
-/// Returns true once `delay` has elapsed since `copied_at`, as measured against `now`.
-/// Pure helper so it can be unit-tested without driving the app's async runtime; the
-/// actual clearing (calling `iced::clipboard::write(String::new())`) is wired into
-/// Task H1's `Message::Tick` handler, which will call this alongside the auto-lock check.
-pub fn should_clear_clipboard(
-    copied_at: Instant,
-    now: Instant,
-    delay: std::time::Duration,
-) -> bool {
-    now.duration_since(copied_at) >= delay
-}
-
-/// How long the app may sit idle (no `Message` other than `Tick` observed) before
-/// `Message::Tick` locks the vault, per `should_lock`.
-pub const AUTO_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
-
-/// How long a copied password stays on the clipboard before `Message::Tick` clears it,
-/// per `should_clear_clipboard`.
-pub const CLIPBOARD_CLEAR_DELAY: std::time::Duration = std::time::Duration::from_secs(25);
-
-/// Returns true once `timeout` has elapsed since `last_activity`, as measured against
-/// `now`. Pure helper so it can be unit-tested without driving the app's async runtime;
-/// the actual locking (reassigning `self.screen` to `Screen::Locked`, which drops the
-/// `Vault` via ownership) is wired into `Message::Tick`'s handler.
-pub fn should_lock(last_activity: Instant, now: Instant, timeout: std::time::Duration) -> bool {
-    now.duration_since(last_activity) >= timeout
-}
-
-fn enter_unlocked_or_migration(vault: Vault) -> Screen {
-    if vault.needs_migration() {
-        Screen::MigrationPrompt {
-            vault,
-            last_activity: Instant::now(),
-        }
-    } else {
-        unlocked_list(vault)
-    }
-}
-
-fn unlocked_list(vault: Vault) -> Screen {
-    Screen::Unlocked {
-        vault,
-        view: UnlockedView::List {
-            query: String::new(),
-        },
-        last_activity: Instant::now(),
-        clipboard_copied_at: None,
-    }
-}
-
-/// The screen shown when the app auto-locks: the `Vault` is dropped by moving out of it.
-fn locked_screen() -> Screen {
-    Screen::Locked {
-        path: Vault::locate().unwrap_or_default(),
-        password: String::new(),
-        error: None,
-        unlocking: false,
-    }
-}
-
-/// The bar running across the top of every unlocked-app screen: a title on the left,
-/// and (optionally) a row of low-emphasis actions pinned to the right.
-fn top_bar<'a>(
-    title: impl text::IntoFragment<'a>,
-    actions: Vec<Element<'a, Message>>,
-) -> Element<'a, Message> {
-    let mut bar = row![text(title).size(style::HEADING_SIZE)]
-        .align_y(Alignment::Center)
-        .spacing(style::SPACE_MD);
-    bar = bar.push(Space::with_width(Length::Fill));
-    for action in actions {
-        bar = bar.push(action);
-    }
-    container(bar)
-        .padding([style::SPACE_MD, style::SPACE_LG])
-        .width(Length::Fill)
-        .style(style::header_bar)
-        .into()
-}
-
-/// A single low-emphasis action rendered in a [`top_bar`] or as a form's escape hatch
-/// (Back / Cancel), so navigation never visually competes with a screen's primary
-/// action.
-fn ghost<'a>(label: &'a str, on_press: Message) -> Element<'a, Message> {
-    button(text(label).size(style::CAPTION_SIZE))
-        .on_press(on_press)
-        .style(style::ghost_button)
-        .into()
-}
-
-/// A full-width primary-action button with a centered label — the one emphasized
-/// control on a form (Create vault, Unlock, Save, …).
-fn primary_button<'a>(label: &'a str, on_press: Message) -> Element<'a, Message> {
-    button(text(label).width(Length::Fill).center())
-        .on_press(on_press)
-        .padding(style::SPACE_SM)
-        .width(Length::Fill)
-        .style(button::primary)
-        .into()
-}
-
-/// A full-window message, centered, used for the brief transitional screens
-/// (locating the vault file, running a migration) that have no controls of their own.
-fn centered_message<'a>(message: &'a str) -> Element<'a, Message> {
-    container(
-        text(message)
-            .size(style::BODY_SIZE)
-            .style(style::muted_text),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .center_x(Length::Fill)
-    .center_y(Length::Fill)
-    .into()
-}
-
-/// Wraps a screen's content in the app's card surface, centered in the window — the
-/// shared frame for auth screens, confirmation prompts, and one-off forms.
-fn card_screen<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    let card = container(content.into())
-        .width(Length::Fixed(style::FORM_WIDTH))
-        .padding(style::SPACE_XL)
-        .style(style::card);
-    container(card)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .center_x(Length::Fill)
-        .center_y(Length::Fill)
-        .into()
 }
 
 impl std::fmt::Debug for Screen {
@@ -274,15 +122,616 @@ impl std::fmt::Debug for Screen {
     }
 }
 
+pub enum UnlockedView {
+    Browse {
+        query: String,
+        filter: HealthFilter,
+        selected: Option<(String, String)>,
+        revealed: bool,
+        history_revealed: BTreeSet<usize>,
+        copied_feedback: Option<(CopyFeedbackTarget, Instant)>,
+    },
+    Edit {
+        key: Option<(String, String)>,
+        account: String,
+        username: String,
+        password: Zeroizing<String>,
+        show_password: bool,
+        generator: GeneratorOptions,
+        return_query: String,
+        return_filter: HealthFilter,
+        return_selected: Option<(String, String)>,
+        error: Option<VaultError>,
+    },
+    DeleteConfirm {
+        key: (String, String),
+        return_query: String,
+        return_filter: HealthFilter,
+        error: Option<VaultError>,
+    },
+    ChangeMasterPassword {
+        new: Zeroizing<String>,
+        confirm: Zeroizing<String>,
+        show_new: bool,
+        show_confirm: bool,
+        return_query: String,
+        return_filter: HealthFilter,
+        return_selected: Option<(String, String)>,
+        error: Option<VaultError>,
+    },
+    Versions {
+        versions: Vec<VersionInfo>,
+        selected_version: Option<usize>,
+        version_password: Zeroizing<String>,
+        show_password: bool,
+        return_query: String,
+        return_filter: HealthFilter,
+        return_selected: Option<(String, String)>,
+        error: Option<VaultError>,
+    },
+    Import {
+        source_path: String,
+        password: Zeroizing<String>,
+        show_password: bool,
+        use_current_password: bool,
+        mode: ImportMode,
+        return_query: String,
+        return_filter: HealthFilter,
+        return_selected: Option<(String, String)>,
+        error: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    Located(Option<PathBuf>),
+    // Auth
+    PasswordChanged(String),
+    ToggleLockShowPassword,
+    UnlockSubmitted,
+    UnlockCompleted(Result<Vault, VaultError>),
+    CreatePasswordChanged(String),
+    CreateConfirmChanged(String),
+    ToggleCreateShowPassword,
+    ToggleCreateShowConfirm,
+    CreateFocusConfirm,
+    CreateSubmitted,
+    CreateCompleted(Result<Vault, VaultError>),
+    // Legacy format migration prompt
+    MigrateAccepted,
+    MigrateDeclined,
+    MigrateCompleted(Vault, Result<(), VaultError>),
+    // One-click v1 -> v2 upgrade banner
+    UpgradeToV2Requested,
+    UpgradeToV2Completed(Vault, Result<Option<usize>, VaultError>),
+    DismissUpgradeBanner,
+    // Theme & session locking
+    ToggleTheme,
+    LockNow,
+    // Workspace browse
+    SearchChanged(String),
+    HealthFilterChanged(HealthFilter),
+    ResetFilters,
+    CredentialSelected(String, String),
+    RevealToggled,
+    HistoryRevealToggled(usize),
+    CopyPassword(String),
+    CopyHistoryPassword(usize, String),
+    CopyUsername(String),
+    ClearClipboardNow,
+    NavigateToBrowse,
+    // Add / Edit credential
+    NavigateToAdd,
+    NavigateToEdit(String, String),
+    EditAccountChanged(String),
+    EditUsernameChanged(String),
+    EditPasswordChanged(String),
+    ToggleEditShowPassword,
+    GeneratorLengthChanged(usize),
+    GeneratorUpperToggled(bool),
+    GeneratorLowerToggled(bool),
+    GeneratorDigitsToggled(bool),
+    GeneratorSymbolsToggled(bool),
+    GeneratePassword,
+    EditSubmitted,
+    EditCompleted(Vault, Result<(String, String), VaultError>),
+    // Delete confirm
+    DeleteRequested(String, String),
+    DeleteConfirmed,
+    DeleteCancelled,
+    DeleteCompleted(Vault, Result<(), VaultError>),
+    // Change master password
+    NavigateToChangeMasterPassword,
+    ChangeMpNewChanged(String),
+    ChangeMpConfirmChanged(String),
+    ToggleChangeMpShowNew,
+    ToggleChangeMpShowConfirm,
+    ChangeMpSubmitted,
+    ChangeMpCompleted(Vault, Result<(), VaultError>),
+    // Versions
+    NavigateToVersions,
+    VersionSelected(usize),
+    SwitchVersionPasswordChanged(String),
+    ToggleVersionShowPassword,
+    SwitchVersionRequested(usize),
+    SwitchVersionCompleted(Vault, Result<(), VaultError>),
+    // .enc import (pre-unlock and unlocked)
+    NavigateToImportBeforeUnlock,
+    NavigateToImport,
+    ImportBrowseClicked,
+    ImportFilePicked(Option<PathBuf>),
+    ImportPathChanged(String),
+    ImportPasswordChanged(String),
+    ToggleImportShowPassword,
+    ImportUseCurrentPasswordToggled(bool),
+    ImportModeSelected(ImportMode),
+    ImportSubmitted,
+    ImportBeforeUnlockCompleted(Result<(Vault, ImportSummary, PathBuf), VaultError>),
+    ImportUnlockedCompleted(Vault, Result<ImportSummary, VaultError>),
+    ImportCancelled,
+    // Keyboard shortcuts & focus
+    ShortcutFocusSearch,
+    ShortcutNewCredential,
+    EscapePressed,
+    FocusCycle {
+        reverse: bool,
+    },
+    SelectAdjacentCredential(isize),
+    // Clipboard timer & tick
+    ClipboardCheckedForClear {
+        expected: String,
+        current: Option<String>,
+    },
+    Tick,
+}
+
+/// Runs a blocking CPU/disk operation off the UI thread when inside a Tokio runtime,
+/// and inline when driven by headless unit tests without a runtime.
+pub fn run_blocking<F, T, M>(f: F, map: fn(T) -> M) -> Task<M>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+    M: Send + 'static,
+{
+    Task::perform(
+        async move {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                tokio::task::spawn_blocking(f)
+                    .await
+                    .expect("blocking worker panicked")
+            } else {
+                f()
+            }
+        },
+        map,
+    )
+}
+
+/// Returns true once `delay` has elapsed since `copied_at`, as measured against `now`.
+pub fn should_clear_clipboard(copied_at: Instant, now: Instant, delay: Duration) -> bool {
+    now.duration_since(copied_at) >= delay
+}
+
+/// Returns true once `timeout` has elapsed since `last_activity`, as measured against `now`.
+pub fn should_lock(last_activity: Instant, now: Instant, timeout: Duration) -> bool {
+    now.duration_since(last_activity) >= timeout
+}
+
+fn default_vault_path() -> PathBuf {
+    get_encrypted_file_path(ENCRYPTED_FILENAME)
+}
+
+fn browse_view(
+    query: String,
+    filter: HealthFilter,
+    selected: Option<(String, String)>,
+) -> UnlockedView {
+    UnlockedView::Browse {
+        query,
+        filter,
+        selected,
+        revealed: false,
+        history_revealed: BTreeSet::new(),
+        copied_feedback: None,
+    }
+}
+
+fn enter_unlocked_or_migration(
+    vault: Vault,
+    vault_path: PathBuf,
+    session_password: Option<Zeroizing<String>>,
+) -> Screen {
+    if vault.needs_migration() {
+        Screen::MigrationPrompt {
+            vault,
+            vault_path,
+            session_password,
+            last_activity: Instant::now(),
+        }
+    } else {
+        unlocked_browse(vault, vault_path, session_password, false, None)
+    }
+}
+
+fn unlocked_browse(
+    vault: Vault,
+    vault_path: PathBuf,
+    session_password: Option<Zeroizing<String>>,
+    upgrade_banner_dismissed: bool,
+    selected: Option<(String, String)>,
+) -> Screen {
+    Screen::Unlocked {
+        vault,
+        vault_path,
+        session_password,
+        view: browse_view(String::new(), HealthFilter::All, selected),
+        last_activity: Instant::now(),
+        upgrade_banner_dismissed,
+    }
+}
+
+fn locked_screen(path: PathBuf, notice: Option<String>) -> Screen {
+    Screen::Locked {
+        path,
+        password: Zeroizing::new(String::new()),
+        show_password: false,
+        error: None,
+        notice,
+        unlocking: false,
+    }
+}
+
+fn format_import_toast(summary: &ImportSummary, mode: Option<ImportMode>) -> String {
+    match mode {
+        None => match summary.backup_slot {
+            Some(slot) => format!(
+                "Imported {} credential(s) from {} (previous vault backed up as v{})",
+                summary.imported,
+                summary.source_format.label(),
+                slot
+            ),
+            None => format!(
+                "Imported {} credential(s) from {}",
+                summary.imported,
+                summary.source_format.label()
+            ),
+        },
+        Some(ImportMode::Merge) => format!(
+            "Merged {} credential(s), skipped {} existing (from {})",
+            summary.imported,
+            summary.skipped_existing,
+            summary.source_format.short_label()
+        ),
+        Some(ImportMode::Replace) => match summary.backup_slot {
+            Some(slot) => format!(
+                "Replaced vault with {} credential(s) from {} (backup saved as v{})",
+                summary.imported,
+                summary.source_format.short_label(),
+                slot
+            ),
+            None => format!(
+                "Replaced vault with {} credential(s) from {}",
+                summary.imported,
+                summary.source_format.short_label()
+            ),
+        },
+    }
+}
+
+/// Maps keyboard events to application messages, including shortcuts while text inputs are focused.
+pub fn handle_key_press(key: Key, modifiers: Modifiers, ignored: bool) -> Option<Message> {
+    if modifiers.command() && !modifiers.alt() {
+        if let Key::Character(c) = key.as_ref() {
+            if c.eq_ignore_ascii_case("f") {
+                return Some(Message::ShortcutFocusSearch);
+            }
+            if c.eq_ignore_ascii_case("n") {
+                return Some(Message::ShortcutNewCredential);
+            }
+            if c.eq_ignore_ascii_case("l") {
+                return Some(Message::LockNow);
+            }
+        }
+    }
+
+    match key.as_ref() {
+        Key::Named(Named::Escape) => Some(Message::EscapePressed),
+        Key::Named(Named::Tab) if ignored => Some(Message::FocusCycle {
+            reverse: modifiers.shift(),
+        }),
+        Key::Named(Named::ArrowDown) if ignored => Some(Message::SelectAdjacentCredential(1)),
+        Key::Named(Named::ArrowUp) if ignored => Some(Message::SelectAdjacentCredential(-1)),
+        _ => None,
+    }
+}
+
+fn handle_keyboard_event(
+    event: iced::Event,
+    status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) = event
+    else {
+        return None;
+    };
+    handle_key_press(key, modifiers, status == iced::event::Status::Ignored)
+}
+
 #[derive(Default)]
 pub struct SekretsApp {
     pub screen: Option<Screen>,
+    pub theme_mode: ThemeMode,
+    /// Stored at top level so delayed clipboard wiping fires even after auto-lock or manual lock.
+    pub clipboard_copied_at: Option<(Instant, Zeroizing<String>)>,
+    pub toast: Option<(String, Instant)>,
+}
+
+struct UnlockedState {
+    vault: Vault,
+    vault_path: PathBuf,
+    session_password: Option<Zeroizing<String>>,
+    view: UnlockedView,
+    last_activity: Instant,
+    upgrade_banner_dismissed: bool,
+}
+
+struct WorkingState {
+    vault_path: PathBuf,
+    session_password: Option<Zeroizing<String>>,
+    upgrade_banner_dismissed: bool,
+    view: UnlockedView,
 }
 
 impl SekretsApp {
+    pub fn new() -> (Self, Task<Message>) {
+        (
+            SekretsApp {
+                screen: Some(Screen::Locating),
+                ..Default::default()
+            },
+            run_blocking(Vault::locate, Message::Located),
+        )
+    }
+
+    pub fn title(&self) -> String {
+        "Sekrets".to_string()
+    }
+
+    pub fn theme(&self) -> iced::Theme {
+        style::theme_for(self.theme_mode)
+    }
+
+    pub fn is_vault_session_active(&self) -> bool {
+        matches!(
+            &self.screen,
+            Some(Screen::Unlocked { .. })
+                | Some(Screen::MigrationPrompt { .. })
+                | Some(Screen::Migrating { .. })
+                | Some(Screen::Working { .. })
+        )
+    }
+
+    pub fn tick_interval(&self) -> Option<Duration> {
+        let fast = self.clipboard_copied_at.is_some()
+            || self.toast.is_some()
+            || matches!(
+                &self.screen,
+                Some(Screen::Unlocked {
+                    view: UnlockedView::Browse {
+                        copied_feedback: Some(_),
+                        ..
+                    },
+                    ..
+                })
+            );
+        if fast {
+            Some(Duration::from_secs(1))
+        } else if self.is_vault_session_active() {
+            Some(Duration::from_secs(5))
+        } else {
+            None
+        }
+    }
+
+    pub fn subscription(&self) -> iced::Subscription<Message> {
+        let keyboard_sub = iced::event::listen_with(handle_keyboard_event);
+        let tick_sub = match self.tick_interval() {
+            Some(interval) => iced::time::every(interval).map(|_| Message::Tick),
+            None => iced::Subscription::none(),
+        };
+        iced::Subscription::batch([keyboard_sub, tick_sub])
+    }
+
+    fn set_toast(&mut self, message: impl Into<String>) {
+        self.toast = Some((message.into(), Instant::now()));
+    }
+
+    fn take_unlocked(&mut self) -> Option<UnlockedState> {
+        match self.screen.take() {
+            Some(Screen::Unlocked {
+                vault,
+                vault_path,
+                session_password,
+                view,
+                last_activity,
+                upgrade_banner_dismissed,
+            }) => Some(UnlockedState {
+                vault,
+                vault_path,
+                session_password,
+                view,
+                last_activity,
+                upgrade_banner_dismissed,
+            }),
+            other => {
+                self.screen = other;
+                None
+            }
+        }
+    }
+
+    fn begin_working(&mut self, state: UnlockedState, op: WorkingKind) -> Vault {
+        self.screen = Some(Screen::Working {
+            vault_path: state.vault_path,
+            session_password: state.session_password,
+            last_activity: state.last_activity,
+            upgrade_banner_dismissed: state.upgrade_banner_dismissed,
+            op,
+            view: Box::new(state.view),
+        });
+        state.vault
+    }
+
+    fn take_working(&mut self, expected_op: WorkingKind) -> Option<WorkingState> {
+        match self.screen.take() {
+            Some(Screen::Working {
+                vault_path,
+                session_password,
+                upgrade_banner_dismissed,
+                op,
+                view,
+                ..
+            }) if op == expected_op => Some(WorkingState {
+                vault_path,
+                session_password,
+                upgrade_banner_dismissed,
+                view: *view,
+            }),
+            other => {
+                // App locked while async work was in flight: preserve current screen & drop vault.
+                self.screen = other;
+                None
+            }
+        }
+    }
+
+    fn active_vault_path(&self) -> Option<PathBuf> {
+        match &self.screen {
+            Some(Screen::Unlocked { vault_path, .. })
+            | Some(Screen::MigrationPrompt { vault_path, .. })
+            | Some(Screen::Migrating { vault_path, .. })
+            | Some(Screen::Working { vault_path, .. }) => Some(vault_path.clone()),
+            _ => None,
+        }
+    }
+
+    fn lock_active_session(&mut self, notice: String) -> Task<Message> {
+        let Some(path) = self.active_vault_path() else {
+            return Task::none();
+        };
+        // Replacing `self.screen` drops `Vault`, `session_password`, and form secrets (`Zeroizing`).
+        // `self.clipboard_copied_at` stays intact on `SekretsApp` so clipboard clearing still fires.
+        self.screen = Some(locked_screen(path, Some(notice)));
+        text_input::focus(views::locked_password_id())
+    }
+
+    fn copy_secret_to_clipboard(
+        &mut self,
+        secret: String,
+        target: CopyFeedbackTarget,
+    ) -> Task<Message> {
+        let now = Instant::now();
+        self.clipboard_copied_at = Some((now, Zeroizing::new(secret.clone())));
+        if let Some(Screen::Unlocked {
+            view: UnlockedView::Browse {
+                copied_feedback, ..
+            },
+            ..
+        }) = &mut self.screen
+        {
+            *copied_feedback = Some((target, now));
+        }
+        self.set_toast(format!(
+            "Password copied — clipboard clears in {}s",
+            CLIPBOARD_CLEAR_DELAY.as_secs()
+        ));
+        iced::clipboard::write(secret)
+    }
+
+    fn cancel_current_subview(&mut self) -> Task<Message> {
+        let screen = self.screen.take();
+        match screen {
+            Some(Screen::Unlocked {
+                vault,
+                vault_path,
+                session_password,
+                view,
+                last_activity,
+                upgrade_banner_dismissed,
+            }) => {
+                let next_view = match view {
+                    UnlockedView::Edit {
+                        return_query,
+                        return_filter,
+                        return_selected,
+                        ..
+                    }
+                    | UnlockedView::ChangeMasterPassword {
+                        return_query,
+                        return_filter,
+                        return_selected,
+                        ..
+                    }
+                    | UnlockedView::Versions {
+                        return_query,
+                        return_filter,
+                        return_selected,
+                        ..
+                    }
+                    | UnlockedView::Import {
+                        return_query,
+                        return_filter,
+                        return_selected,
+                        ..
+                    } => browse_view(return_query, return_filter, return_selected),
+                    UnlockedView::DeleteConfirm {
+                        key,
+                        return_query,
+                        return_filter,
+                        ..
+                    } => browse_view(return_query, return_filter, Some(key)),
+                    other @ UnlockedView::Browse { .. } => other,
+                };
+                self.screen = Some(Screen::Unlocked {
+                    vault,
+                    vault_path,
+                    session_password,
+                    view: next_view,
+                    last_activity,
+                    upgrade_banner_dismissed,
+                });
+                Task::none()
+            }
+            Some(Screen::ImportBeforeUnlock {
+                return_to_existing_vault,
+                vault_path,
+                importing: false,
+                ..
+            }) => {
+                if return_to_existing_vault {
+                    self.screen = Some(locked_screen(vault_path, None));
+                    text_input::focus(views::locked_password_id())
+                } else {
+                    self.screen = Some(Screen::NoVaultFound {
+                        path: vault_path,
+                        password: Zeroizing::new(String::new()),
+                        confirm: Zeroizing::new(String::new()),
+                        show_password: false,
+                        show_confirm: false,
+                        error: None,
+                        creating: false,
+                    });
+                    text_input::focus(views::create_password_id())
+                }
+            }
+            other => {
+                self.screen = other;
+                Task::none()
+            }
+        }
+    }
+
     pub fn update(&mut self, message: Message) -> Task<Message> {
-        // `Tick` and the timer-driven clipboard read-back are not user activity, so they
-        // must not postpone the idle auto-lock.
         if !matches!(
             message,
             Message::Tick | Message::ClipboardCheckedForClear { .. }
@@ -290,36 +739,47 @@ impl SekretsApp {
             match &mut self.screen {
                 Some(Screen::Unlocked { last_activity, .. })
                 | Some(Screen::MigrationPrompt { last_activity, .. })
-                | Some(Screen::Migrating { last_activity }) => *last_activity = Instant::now(),
+                | Some(Screen::Migrating { last_activity, .. })
+                | Some(Screen::Working { last_activity, .. }) => *last_activity = Instant::now(),
                 _ => {}
             }
         }
+
         match message {
             Message::Located(Some(path)) => {
-                self.screen = Some(Screen::Locked {
-                    path,
-                    password: String::new(),
-                    error: None,
-                    unlocking: false,
-                });
-                Task::none()
+                self.screen = Some(locked_screen(path, None));
+                text_input::focus(views::locked_password_id())
             }
             Message::Located(None) => {
-                let path = sekrets_core::helpers::directories::get_encrypted_file_path(
-                    sekrets_core::encryption::encryptor::ENCRYPTED_FILENAME,
-                );
                 self.screen = Some(Screen::NoVaultFound {
-                    path,
-                    password: String::new(),
-                    confirm: String::new(),
+                    path: default_vault_path(),
+                    password: Zeroizing::new(String::new()),
+                    confirm: Zeroizing::new(String::new()),
+                    show_password: false,
+                    show_confirm: false,
                     error: None,
                     creating: false,
                 });
-                Task::none()
+                text_input::focus(views::create_password_id())
             }
             Message::PasswordChanged(new_password) => {
-                if let Some(Screen::Locked { password, .. }) = &mut self.screen {
-                    *password = new_password;
+                if let Some(Screen::Locked {
+                    password,
+                    error,
+                    unlocking,
+                    ..
+                }) = &mut self.screen
+                {
+                    if !*unlocking {
+                        *password = Zeroizing::new(new_password);
+                        *error = None;
+                    }
+                }
+                Task::none()
+            }
+            Message::ToggleLockShowPassword => {
+                if let Some(Screen::Locked { show_password, .. }) = &mut self.screen {
+                    *show_password = !*show_password;
                 }
                 Task::none()
             }
@@ -327,21 +787,34 @@ impl SekretsApp {
                 let password = match &mut self.screen {
                     Some(Screen::Locked {
                         password,
+                        error,
                         unlocking,
                         ..
                     }) => {
+                        if *unlocking {
+                            return Task::none();
+                        }
+                        *error = None;
                         *unlocking = true;
-                        password.clone()
+                        password.to_string()
                     }
                     _ => return Task::none(),
                 };
-                Task::perform(
-                    async move { Vault::unlock(&password) },
-                    Message::UnlockCompleted,
-                )
+                run_blocking(move || Vault::unlock(&password), Message::UnlockCompleted)
             }
             Message::UnlockCompleted(Ok(vault)) => {
-                self.screen = Some(enter_unlocked_or_migration(vault));
+                let (vault_path, session_password) = match self.screen.take() {
+                    Some(Screen::Locked { path, password, .. }) => (path, Some(password)),
+                    other => {
+                        self.screen = other;
+                        (default_vault_path(), None)
+                    }
+                };
+                self.screen = Some(enter_unlocked_or_migration(
+                    vault,
+                    vault_path,
+                    session_password,
+                ));
                 Task::none()
             }
             Message::UnlockCompleted(Err(err)) => {
@@ -352,20 +825,51 @@ impl SekretsApp {
                     *error = Some(err);
                     *unlocking = false;
                 }
-                Task::none()
+                text_input::focus(views::locked_password_id())
             }
             Message::CreatePasswordChanged(new_password) => {
-                if let Some(Screen::NoVaultFound { password, .. }) = &mut self.screen {
-                    *password = new_password;
+                if let Some(Screen::NoVaultFound {
+                    password,
+                    error,
+                    creating,
+                    ..
+                }) = &mut self.screen
+                {
+                    if !*creating {
+                        *password = Zeroizing::new(new_password);
+                        *error = None;
+                    }
                 }
                 Task::none()
             }
             Message::CreateConfirmChanged(new_confirm) => {
-                if let Some(Screen::NoVaultFound { confirm, .. }) = &mut self.screen {
-                    *confirm = new_confirm;
+                if let Some(Screen::NoVaultFound {
+                    confirm,
+                    error,
+                    creating,
+                    ..
+                }) = &mut self.screen
+                {
+                    if !*creating {
+                        *confirm = Zeroizing::new(new_confirm);
+                        *error = None;
+                    }
                 }
                 Task::none()
             }
+            Message::ToggleCreateShowPassword => {
+                if let Some(Screen::NoVaultFound { show_password, .. }) = &mut self.screen {
+                    *show_password = !*show_password;
+                }
+                Task::none()
+            }
+            Message::ToggleCreateShowConfirm => {
+                if let Some(Screen::NoVaultFound { show_confirm, .. }) = &mut self.screen {
+                    *show_confirm = !*show_confirm;
+                }
+                Task::none()
+            }
+            Message::CreateFocusConfirm => text_input::focus(views::create_confirm_id()),
             Message::CreateSubmitted => {
                 let password = match &mut self.screen {
                     Some(Screen::NoVaultFound {
@@ -375,22 +879,47 @@ impl SekretsApp {
                         creating,
                         ..
                     }) => {
-                        if password != confirm {
-                            *error = Some("Passwords don't match".to_string());
+                        if *creating {
                             return Task::none();
                         }
+                        if password.is_empty() {
+                            *error = Some("Master password cannot be empty.".to_string());
+                            return Task::none();
+                        }
+                        if *password != *confirm {
+                            *error = Some("Passwords don't match.".to_string());
+                            return Task::none();
+                        }
+                        *error = None;
                         *creating = true;
-                        password.clone()
+                        password.to_string()
                     }
                     _ => return Task::none(),
                 };
-                Task::perform(
-                    async move { Vault::create(&password) },
-                    Message::CreateCompleted,
-                )
+                run_blocking(move || Vault::create(&password), Message::CreateCompleted)
             }
             Message::CreateCompleted(Ok(vault)) => {
-                self.screen = Some(enter_unlocked_or_migration(vault));
+                let (vault_path, session_password) = match self.screen.take() {
+                    Some(Screen::NoVaultFound {
+                        path,
+                        password,
+                        mut confirm,
+                        ..
+                    }) => {
+                        confirm.zeroize();
+                        (path, Some(password))
+                    }
+                    other => {
+                        self.screen = other;
+                        (default_vault_path(), None)
+                    }
+                };
+                self.screen = Some(enter_unlocked_or_migration(
+                    vault,
+                    vault_path,
+                    session_password,
+                ));
+                self.set_toast("Vault created with Quantum-Hardened v2 encryption");
                 Task::none()
             }
             Message::CreateCompleted(Err(err)) => {
@@ -404,343 +933,777 @@ impl SekretsApp {
                 Task::none()
             }
             Message::MigrateAccepted => {
-                let vault = match self.screen.take() {
-                    Some(Screen::MigrationPrompt { vault, .. }) => vault,
+                let (vault, vault_path, session_password) = match self.screen.take() {
+                    Some(Screen::MigrationPrompt {
+                        vault,
+                        vault_path,
+                        session_password,
+                        ..
+                    }) => (vault, vault_path, session_password),
                     other => {
                         self.screen = other;
                         return Task::none();
                     }
                 };
-                // A real screen (rather than `None`) so the subscription keeps ticking
-                // and the app can still auto-lock while the migration runs.
                 self.screen = Some(Screen::Migrating {
+                    vault_path,
+                    session_password,
                     last_activity: Instant::now(),
                 });
-                Task::perform(
-                    async move {
-                        let mut vault = vault;
-                        let result = vault.migrate();
-                        (vault, result)
+                run_blocking(
+                    move || {
+                        let mut v = vault;
+                        let res = v.migrate();
+                        (v, res)
                     },
-                    |(vault, result)| Message::MigrateCompleted(vault, result),
+                    |(v, res)| Message::MigrateCompleted(v, res),
                 )
             }
             Message::MigrateDeclined => {
-                if let Some(Screen::MigrationPrompt { vault, .. }) = self.screen.take() {
-                    self.screen = Some(unlocked_list(vault));
+                match self.screen.take() {
+                    Some(Screen::MigrationPrompt {
+                        vault,
+                        vault_path,
+                        session_password,
+                        ..
+                    }) => {
+                        self.screen = Some(unlocked_browse(
+                            vault,
+                            vault_path,
+                            session_password,
+                            false,
+                            None,
+                        ));
+                    }
+                    other => self.screen = other,
                 }
                 Task::none()
             }
-            Message::MigrateCompleted(vault, _result) => {
-                // If the app auto-locked while the migration was in flight, honour that:
-                // dropping `vault` here is what actually discards the decrypted secrets
-                // the pending future was holding.
-                if !matches!(self.screen, Some(Screen::Migrating { .. })) {
+            Message::MigrateCompleted(vault, result) => {
+                let (vault_path, session_password) = match self.screen.take() {
+                    Some(Screen::Migrating {
+                        vault_path,
+                        session_password,
+                        ..
+                    }) => (vault_path, session_password),
+                    other => {
+                        // App locked while migration was in flight: drop `vault`.
+                        self.screen = other;
+                        return Task::none();
+                    }
+                };
+                self.screen = Some(unlocked_browse(
+                    vault,
+                    vault_path,
+                    session_password,
+                    false,
+                    None,
+                ));
+                match result {
+                    Ok(()) => self.set_toast("Vault upgraded to Quantum-Hardened v2"),
+                    Err(e) => self.set_toast(format!("Upgrade deferred: {e}")),
+                }
+                Task::none()
+            }
+            Message::UpgradeToV2Requested => {
+                let Some(state) = self.take_unlocked() else {
                     return Task::none();
+                };
+                let vault = self.begin_working(state, WorkingKind::UpgradingToV2);
+                run_blocking(
+                    move || {
+                        let mut v = vault;
+                        let res = v.upgrade_to_v2();
+                        (v, res)
+                    },
+                    |(v, res)| Message::UpgradeToV2Completed(v, res),
+                )
+            }
+            Message::UpgradeToV2Completed(vault, result) => {
+                let Some(ctx) = self.take_working(WorkingKind::UpgradingToV2) else {
+                    return Task::none();
+                };
+                self.screen = Some(Screen::Unlocked {
+                    vault,
+                    vault_path: ctx.vault_path,
+                    session_password: ctx.session_password,
+                    view: ctx.view,
+                    last_activity: Instant::now(),
+                    upgrade_banner_dismissed: ctx.upgrade_banner_dismissed,
+                });
+                match result {
+                    Ok(Some(slot)) => self.set_toast(format!(
+                        "Upgraded to Quantum-Hardened v2 (backup saved as v{slot})"
+                    )),
+                    Ok(None) => self.set_toast("Upgraded to Quantum-Hardened v2"),
+                    Err(err) => self.set_toast(format!("Upgrade failed: {err}")),
                 }
-                // Migration failure: the in-memory vault is still usable even if the
-                // backup/persist step failed, so proceed to Unlocked rather than strand
-                // the user on a dead-end screen. `needs_migration()` correctly stays
-                // true on failure (Vault::migrate's `?` short-circuits before clearing
-                // the flag), so the user is re-prompted on their next full unlock. A
-                // future iteration could surface the failure as a banner in the List
-                // view instead of silently proceeding.
-                self.screen = Some(unlocked_list(vault));
                 Task::none()
             }
+            Message::DismissUpgradeBanner => {
+                if let Some(Screen::Unlocked {
+                    upgrade_banner_dismissed,
+                    ..
+                }) = &mut self.screen
+                {
+                    *upgrade_banner_dismissed = true;
+                }
+                Task::none()
+            }
+            Message::ToggleTheme => {
+                self.theme_mode = self.theme_mode.toggle();
+                Task::none()
+            }
+            Message::LockNow => self.lock_active_session("Vault locked.".to_string()),
             Message::SearchChanged(new_query) => {
                 if let Some(Screen::Unlocked {
-                    view: UnlockedView::List { query },
-                    last_activity,
+                    view: UnlockedView::Browse { query, .. },
                     ..
                 }) = &mut self.screen
                 {
                     *query = new_query;
-                    *last_activity = Instant::now();
+                }
+                Task::none()
+            }
+            Message::HealthFilterChanged(new_filter) => {
+                if let Some(Screen::Unlocked {
+                    view: UnlockedView::Browse { filter, .. },
+                    ..
+                }) = &mut self.screen
+                {
+                    *filter = new_filter;
+                }
+                Task::none()
+            }
+            Message::ResetFilters => {
+                if let Some(Screen::Unlocked {
+                    view: UnlockedView::Browse { query, filter, .. },
+                    ..
+                }) = &mut self.screen
+                {
+                    query.clear();
+                    *filter = HealthFilter::All;
                 }
                 Task::none()
             }
             Message::CredentialSelected(account, username) => {
                 if let Some(Screen::Unlocked {
-                    view,
-                    last_activity,
+                    view:
+                        UnlockedView::Browse {
+                            selected,
+                            revealed,
+                            history_revealed,
+                            copied_feedback,
+                            ..
+                        },
                     ..
                 }) = &mut self.screen
                 {
-                    *view = UnlockedView::Detail {
-                        key: (account, username),
-                        revealed: false,
-                    };
-                    *last_activity = Instant::now();
+                    *selected = Some((account, username));
+                    *revealed = false;
+                    history_revealed.clear();
+                    *copied_feedback = None;
                 }
                 Task::none()
             }
             Message::RevealToggled => {
                 if let Some(Screen::Unlocked {
-                    view: UnlockedView::Detail { revealed, .. },
-                    last_activity,
+                    view: UnlockedView::Browse { revealed, .. },
                     ..
                 }) = &mut self.screen
                 {
                     *revealed = !*revealed;
-                    *last_activity = Instant::now();
+                }
+                Task::none()
+            }
+            Message::HistoryRevealToggled(idx) => {
+                if let Some(Screen::Unlocked {
+                    view:
+                        UnlockedView::Browse {
+                            history_revealed, ..
+                        },
+                    ..
+                }) = &mut self.screen
+                {
+                    if !history_revealed.remove(&idx) {
+                        history_revealed.insert(idx);
+                    }
                 }
                 Task::none()
             }
             Message::CopyPassword(password) => {
+                self.copy_secret_to_clipboard(password, CopyFeedbackTarget::Password)
+            }
+            Message::CopyHistoryPassword(idx, password) => {
+                self.copy_secret_to_clipboard(password, CopyFeedbackTarget::History(idx))
+            }
+            Message::CopyUsername(username) => {
+                self.clipboard_copied_at = None;
                 if let Some(Screen::Unlocked {
-                    last_activity,
-                    clipboard_copied_at,
+                    view:
+                        UnlockedView::Browse {
+                            copied_feedback, ..
+                        },
                     ..
                 }) = &mut self.screen
                 {
-                    *last_activity = Instant::now();
-                    *clipboard_copied_at = Some((Instant::now(), password.clone()));
+                    *copied_feedback = Some((CopyFeedbackTarget::Username, Instant::now()));
                 }
-                iced::clipboard::write(password)
+                self.set_toast("Username copied to clipboard");
+                iced::clipboard::write(username)
             }
-            Message::NavigateToList => {
-                if let Some(Screen::Unlocked { view, .. }) = &mut self.screen {
-                    *view = UnlockedView::List {
-                        query: String::new(),
-                    };
-                }
-                Task::none()
+            Message::ClearClipboardNow => {
+                self.clipboard_copied_at = None;
+                self.set_toast("Clipboard cleared");
+                iced::clipboard::write(String::new())
             }
+            Message::NavigateToBrowse => self.cancel_current_subview(),
             Message::NavigateToAdd => {
-                if let Some(Screen::Unlocked {
-                    view,
-                    last_activity,
-                    ..
-                }) = &mut self.screen
-                {
+                if let Some(Screen::Unlocked { view, .. }) = &mut self.screen {
+                    let (return_query, return_filter, return_selected) = match view {
+                        UnlockedView::Browse {
+                            query,
+                            filter,
+                            selected,
+                            ..
+                        } => (query.clone(), *filter, selected.clone()),
+                        _ => (String::new(), HealthFilter::All, None),
+                    };
                     *view = UnlockedView::Edit {
                         key: None,
                         account: String::new(),
                         username: String::new(),
-                        password: String::new(),
+                        password: Zeroizing::new(String::new()),
+                        show_password: false,
+                        generator: GeneratorOptions::default(),
+                        return_query,
+                        return_filter,
+                        return_selected,
                         error: None,
                     };
-                    *last_activity = Instant::now();
+                    return text_input::focus(views::edit_account_id());
                 }
                 Task::none()
             }
             Message::NavigateToEdit(account, username) => {
-                if let Some(Screen::Unlocked {
-                    vault,
-                    view,
-                    last_activity,
-                    ..
-                }) = &mut self.screen
-                {
-                    let existing_password = vault
-                        .search(&account)
-                        .iter()
-                        .find(|c| c.username == username)
-                        .map(|c| c.password.clone());
-                    if let Some(password) = existing_password {
+                if let Some(Screen::Unlocked { vault, view, .. }) = &mut self.screen {
+                    let (return_query, return_filter, return_selected) = match view {
+                        UnlockedView::Browse {
+                            query,
+                            filter,
+                            selected,
+                            ..
+                        } => (query.clone(), *filter, selected.clone()),
+                        _ => (
+                            String::new(),
+                            HealthFilter::All,
+                            Some((account.clone(), username.clone())),
+                        ),
+                    };
+                    if let Some(cred) = vault.get(&account, &username) {
                         *view = UnlockedView::Edit {
                             key: Some((account.clone(), username.clone())),
-                            account: account.clone(),
-                            username: username.clone(),
-                            password,
+                            account,
+                            username,
+                            password: Zeroizing::new(cred.password.clone()),
+                            show_password: false,
+                            generator: GeneratorOptions::default(),
+                            return_query,
+                            return_filter,
+                            return_selected,
                             error: None,
                         };
+                        return text_input::focus(views::edit_account_id());
                     }
-                    *last_activity = Instant::now();
                 }
                 Task::none()
             }
             Message::EditAccountChanged(v) => {
                 if let Some(Screen::Unlocked {
-                    view: UnlockedView::Edit { account, .. },
+                    view: UnlockedView::Edit { account, error, .. },
                     ..
                 }) = &mut self.screen
                 {
                     *account = v;
+                    *error = None;
                 }
                 Task::none()
             }
             Message::EditUsernameChanged(v) => {
                 if let Some(Screen::Unlocked {
-                    view: UnlockedView::Edit { username, .. },
+                    view:
+                        UnlockedView::Edit {
+                            username, error, ..
+                        },
                     ..
                 }) = &mut self.screen
                 {
                     *username = v;
+                    *error = None;
                 }
                 Task::none()
             }
             Message::EditPasswordChanged(v) => {
                 if let Some(Screen::Unlocked {
-                    view: UnlockedView::Edit { password, .. },
+                    view:
+                        UnlockedView::Edit {
+                            password, error, ..
+                        },
                     ..
                 }) = &mut self.screen
                 {
-                    *password = v;
+                    *password = Zeroizing::new(v);
+                    *error = None;
+                }
+                Task::none()
+            }
+            Message::ToggleEditShowPassword => {
+                if let Some(Screen::Unlocked {
+                    view: UnlockedView::Edit { show_password, .. },
+                    ..
+                }) = &mut self.screen
+                {
+                    *show_password = !*show_password;
+                }
+                Task::none()
+            }
+            Message::GeneratorLengthChanged(len) => {
+                if let Some(Screen::Unlocked {
+                    view: UnlockedView::Edit { generator, .. },
+                    ..
+                }) = &mut self.screen
+                {
+                    generator.length = len.clamp(12, 64);
+                }
+                Task::none()
+            }
+            Message::GeneratorUpperToggled(v) => {
+                if let Some(Screen::Unlocked {
+                    view: UnlockedView::Edit { generator, .. },
+                    ..
+                }) = &mut self.screen
+                {
+                    generator.upper = v;
+                }
+                Task::none()
+            }
+            Message::GeneratorLowerToggled(v) => {
+                if let Some(Screen::Unlocked {
+                    view: UnlockedView::Edit { generator, .. },
+                    ..
+                }) = &mut self.screen
+                {
+                    generator.lower = v;
+                }
+                Task::none()
+            }
+            Message::GeneratorDigitsToggled(v) => {
+                if let Some(Screen::Unlocked {
+                    view: UnlockedView::Edit { generator, .. },
+                    ..
+                }) = &mut self.screen
+                {
+                    generator.digits = v;
+                }
+                Task::none()
+            }
+            Message::GeneratorSymbolsToggled(v) => {
+                if let Some(Screen::Unlocked {
+                    view: UnlockedView::Edit { generator, .. },
+                    ..
+                }) = &mut self.screen
+                {
+                    generator.symbols = v;
                 }
                 Task::none()
             }
             Message::GeneratePassword => {
                 if let Some(Screen::Unlocked {
-                    view: UnlockedView::Edit { password, .. },
+                    view:
+                        UnlockedView::Edit {
+                            password,
+                            show_password,
+                            generator,
+                            error,
+                            ..
+                        },
                     ..
                 }) = &mut self.screen
                 {
                     *password =
-                        sekrets_core::secrets::password_generator::PasswordGenerator::new(None)
-                            .generate_random();
+                        Zeroizing::new(PasswordGenerator::generate_with_options(*generator));
+                    *show_password = true;
+                    *error = None;
                 }
                 Task::none()
             }
             Message::EditSubmitted => {
                 if let Some(Screen::Unlocked {
-                    vault,
                     view:
                         UnlockedView::Edit {
-                            key,
                             account,
                             username,
                             password,
                             error,
+                            ..
                         },
                     ..
                 }) = &mut self.screen
                 {
-                    let result = match key {
-                        None => vault.add(account, username, password),
-                        Some((old_account, old_username)) => {
-                            if old_account == account && old_username == username {
-                                vault.update(account, username, password)
-                            } else {
-                                // Renaming account/username: add the new key first, then
-                                // delete the old one. This ordering matters: if `add` fails
-                                // (e.g. the new account/username collides with a different
-                                // existing credential), the original credential is left
-                                // untouched. If `delete` somehow fails after a successful
-                                // `add`, the worst case is a harmless duplicate entry rather
-                                // than permanent data loss.
-                                vault
-                                    .add(account, username, password)
-                                    .and_then(|_| vault.delete(old_account, old_username))
+                    if account.trim().is_empty() {
+                        *error = Some(VaultError::Validation(
+                            "Account name cannot be empty.".to_string(),
+                        ));
+                        return Task::none();
+                    }
+                    if username.trim().is_empty() {
+                        *error = Some(VaultError::Validation(
+                            "Username cannot be empty.".to_string(),
+                        ));
+                        return Task::none();
+                    }
+                    if password.is_empty() {
+                        *error = Some(VaultError::Validation(
+                            "Password cannot be empty.".to_string(),
+                        ));
+                        return Task::none();
+                    }
+                } else {
+                    return Task::none();
+                }
+
+                let Some(state) = self.take_unlocked() else {
+                    return Task::none();
+                };
+                let (existing_key, acc, user, pw) = match &state.view {
+                    UnlockedView::Edit {
+                        key,
+                        account,
+                        username,
+                        password,
+                        ..
+                    } => (
+                        key.clone(),
+                        account.clone(),
+                        username.clone(),
+                        password.clone(),
+                    ),
+                    _ => unreachable!(),
+                };
+                let vault = self.begin_working(state, WorkingKind::SavingCredential);
+
+                run_blocking(
+                    move || {
+                        let mut v = vault;
+                        let res = match existing_key {
+                            None => v.add(&acc, &user, &pw),
+                            Some((old_acc, old_user)) => {
+                                v.rename_or_update(&old_acc, &old_user, &acc, &user, &pw)
                             }
+                        };
+                        (v, res.map(|()| (acc, user)))
+                    },
+                    |(v, res)| Message::EditCompleted(v, res),
+                )
+            }
+            Message::EditCompleted(vault, result) => {
+                let Some(mut ctx) = self.take_working(WorkingKind::SavingCredential) else {
+                    return Task::none();
+                };
+                match result {
+                    Ok(saved_key) => {
+                        let (is_edit, return_query, return_filter) = match &ctx.view {
+                            UnlockedView::Edit {
+                                key,
+                                return_query,
+                                return_filter,
+                                ..
+                            } => (key.is_some(), return_query.clone(), *return_filter),
+                            _ => (false, String::new(), HealthFilter::All),
+                        };
+                        self.screen = Some(Screen::Unlocked {
+                            vault,
+                            vault_path: ctx.vault_path,
+                            session_password: ctx.session_password,
+                            view: browse_view(return_query, return_filter, Some(saved_key)),
+                            last_activity: Instant::now(),
+                            upgrade_banner_dismissed: ctx.upgrade_banner_dismissed,
+                        });
+                        self.set_toast(if is_edit {
+                            "Credential updated"
+                        } else {
+                            "Credential added"
+                        });
+                    }
+                    Err(err) => {
+                        if let UnlockedView::Edit { error, .. } = &mut ctx.view {
+                            *error = Some(err);
                         }
-                    };
-                    match result {
-                        Ok(()) => {
-                            if let Some(Screen::Unlocked { view, .. }) = &mut self.screen {
-                                *view = UnlockedView::List {
-                                    query: String::new(),
-                                };
-                            }
-                        }
-                        Err(e) => {
-                            *error = Some(e);
-                        }
+                        self.screen = Some(Screen::Unlocked {
+                            vault,
+                            vault_path: ctx.vault_path,
+                            session_password: ctx.session_password,
+                            view: ctx.view,
+                            last_activity: Instant::now(),
+                            upgrade_banner_dismissed: ctx.upgrade_banner_dismissed,
+                        });
                     }
                 }
                 Task::none()
             }
             Message::DeleteRequested(account, username) => {
                 if let Some(Screen::Unlocked { view, .. }) = &mut self.screen {
+                    let (return_query, return_filter) = match view {
+                        UnlockedView::Browse { query, filter, .. } => (query.clone(), *filter),
+                        _ => (String::new(), HealthFilter::All),
+                    };
                     *view = UnlockedView::DeleteConfirm {
                         key: (account, username),
+                        return_query,
+                        return_filter,
                         error: None,
                     };
                 }
                 Task::none()
             }
             Message::DeleteConfirmed => {
-                if let Some(Screen::Unlocked {
-                    vault,
-                    view: UnlockedView::DeleteConfirm { key, error },
-                    ..
-                }) = &mut self.screen
-                {
-                    match vault.delete(&key.0, &key.1) {
-                        Ok(()) => {
-                            if let Some(Screen::Unlocked { view, .. }) = &mut self.screen {
-                                *view = UnlockedView::List {
-                                    query: String::new(),
-                                };
-                            }
+                let Some(state) = self.take_unlocked() else {
+                    return Task::none();
+                };
+                let key = match &state.view {
+                    UnlockedView::DeleteConfirm { key, .. } => key.clone(),
+                    _ => {
+                        self.screen = Some(Screen::Unlocked {
+                            vault: state.vault,
+                            vault_path: state.vault_path,
+                            session_password: state.session_password,
+                            view: state.view,
+                            last_activity: state.last_activity,
+                            upgrade_banner_dismissed: state.upgrade_banner_dismissed,
+                        });
+                        return Task::none();
+                    }
+                };
+                let vault = self.begin_working(state, WorkingKind::DeletingCredential);
+                run_blocking(
+                    move || {
+                        let mut v = vault;
+                        let res = v.delete(&key.0, &key.1);
+                        (v, res)
+                    },
+                    |(v, res)| Message::DeleteCompleted(v, res),
+                )
+            }
+            Message::DeleteCompleted(vault, result) => {
+                let Some(mut ctx) = self.take_working(WorkingKind::DeletingCredential) else {
+                    return Task::none();
+                };
+                match result {
+                    Ok(()) => {
+                        let (return_query, return_filter) = match &ctx.view {
+                            UnlockedView::DeleteConfirm {
+                                return_query,
+                                return_filter,
+                                ..
+                            } => (return_query.clone(), *return_filter),
+                            _ => (String::new(), HealthFilter::All),
+                        };
+                        self.screen = Some(Screen::Unlocked {
+                            vault,
+                            vault_path: ctx.vault_path,
+                            session_password: ctx.session_password,
+                            view: browse_view(return_query, return_filter, None),
+                            last_activity: Instant::now(),
+                            upgrade_banner_dismissed: ctx.upgrade_banner_dismissed,
+                        });
+                        self.set_toast("Credential deleted");
+                    }
+                    Err(err) => {
+                        if let UnlockedView::DeleteConfirm { error, .. } = &mut ctx.view {
+                            *error = Some(err);
                         }
-                        Err(e) => {
-                            *error = Some(e);
-                        }
+                        self.screen = Some(Screen::Unlocked {
+                            vault,
+                            vault_path: ctx.vault_path,
+                            session_password: ctx.session_password,
+                            view: ctx.view,
+                            last_activity: Instant::now(),
+                            upgrade_banner_dismissed: ctx.upgrade_banner_dismissed,
+                        });
                     }
                 }
                 Task::none()
             }
-            Message::DeleteCancelled => {
-                if let Some(Screen::Unlocked { view, .. }) = &mut self.screen {
-                    *view = UnlockedView::List {
-                        query: String::new(),
-                    };
-                }
-                Task::none()
-            }
+            Message::DeleteCancelled => self.cancel_current_subview(),
             Message::NavigateToChangeMasterPassword => {
                 if let Some(Screen::Unlocked { view, .. }) = &mut self.screen {
+                    let (return_query, return_filter, return_selected) = match view {
+                        UnlockedView::Browse {
+                            query,
+                            filter,
+                            selected,
+                            ..
+                        } => (query.clone(), *filter, selected.clone()),
+                        _ => (String::new(), HealthFilter::All, None),
+                    };
                     *view = UnlockedView::ChangeMasterPassword {
-                        new: String::new(),
-                        confirm: String::new(),
+                        new: Zeroizing::new(String::new()),
+                        confirm: Zeroizing::new(String::new()),
+                        show_new: false,
+                        show_confirm: false,
+                        return_query,
+                        return_filter,
+                        return_selected,
                         error: None,
                     };
+                    return text_input::focus(views::change_mp_new_id());
                 }
                 Task::none()
             }
             Message::ChangeMpNewChanged(v) => {
                 if let Some(Screen::Unlocked {
-                    view: UnlockedView::ChangeMasterPassword { new, .. },
+                    view: UnlockedView::ChangeMasterPassword { new, error, .. },
                     ..
                 }) = &mut self.screen
                 {
-                    *new = v;
+                    *new = Zeroizing::new(v);
+                    *error = None;
                 }
                 Task::none()
             }
             Message::ChangeMpConfirmChanged(v) => {
                 if let Some(Screen::Unlocked {
-                    view: UnlockedView::ChangeMasterPassword { confirm, .. },
+                    view: UnlockedView::ChangeMasterPassword { confirm, error, .. },
                     ..
                 }) = &mut self.screen
                 {
-                    *confirm = v;
+                    *confirm = Zeroizing::new(v);
+                    *error = None;
+                }
+                Task::none()
+            }
+            Message::ToggleChangeMpShowNew => {
+                if let Some(Screen::Unlocked {
+                    view: UnlockedView::ChangeMasterPassword { show_new, .. },
+                    ..
+                }) = &mut self.screen
+                {
+                    *show_new = !*show_new;
+                }
+                Task::none()
+            }
+            Message::ToggleChangeMpShowConfirm => {
+                if let Some(Screen::Unlocked {
+                    view: UnlockedView::ChangeMasterPassword { show_confirm, .. },
+                    ..
+                }) = &mut self.screen
+                {
+                    *show_confirm = !*show_confirm;
                 }
                 Task::none()
             }
             Message::ChangeMpSubmitted => {
                 if let Some(Screen::Unlocked {
-                    vault,
                     view:
                         UnlockedView::ChangeMasterPassword {
                             new,
                             confirm,
                             error,
+                            ..
                         },
                     ..
                 }) = &mut self.screen
                 {
-                    if new != confirm {
-                        *error = Some(VaultError::Io("Passwords don't match".to_string()));
-                    } else {
-                        match vault.change_master_password(new) {
-                            Ok(()) => {
-                                if let Some(Screen::Unlocked { view, .. }) = &mut self.screen {
-                                    *view = UnlockedView::List {
-                                        query: String::new(),
-                                    };
-                                }
-                            }
-                            Err(e) => *error = Some(e),
+                    if new.is_empty() {
+                        *error = Some(VaultError::Validation(
+                            "New master password cannot be empty.".to_string(),
+                        ));
+                        return Task::none();
+                    }
+                    if *new != *confirm {
+                        *error = Some(VaultError::Validation("Passwords don't match.".to_string()));
+                        return Task::none();
+                    }
+                } else {
+                    return Task::none();
+                }
+
+                let Some(state) = self.take_unlocked() else {
+                    return Task::none();
+                };
+                let new_pw = match &state.view {
+                    UnlockedView::ChangeMasterPassword { new, .. } => new.clone(),
+                    _ => unreachable!(),
+                };
+                let vault = self.begin_working(state, WorkingKind::ChangingMasterPassword);
+                run_blocking(
+                    move || {
+                        let mut v = vault;
+                        let res = v.change_master_password(&new_pw);
+                        (v, res)
+                    },
+                    |(v, res)| Message::ChangeMpCompleted(v, res),
+                )
+            }
+            Message::ChangeMpCompleted(vault, result) => {
+                let Some(mut ctx) = self.take_working(WorkingKind::ChangingMasterPassword) else {
+                    return Task::none();
+                };
+                match result {
+                    Ok(()) => {
+                        let (new_pw, return_query, return_filter, return_selected) = match &ctx.view
+                        {
+                            UnlockedView::ChangeMasterPassword {
+                                new,
+                                return_query,
+                                return_filter,
+                                return_selected,
+                                ..
+                            } => (
+                                Some(new.clone()),
+                                return_query.clone(),
+                                *return_filter,
+                                return_selected.clone(),
+                            ),
+                            _ => (ctx.session_password, String::new(), HealthFilter::All, None),
+                        };
+                        self.screen = Some(Screen::Unlocked {
+                            vault,
+                            vault_path: ctx.vault_path,
+                            session_password: new_pw,
+                            view: browse_view(return_query, return_filter, return_selected),
+                            last_activity: Instant::now(),
+                            upgrade_banner_dismissed: ctx.upgrade_banner_dismissed,
+                        });
+                        self.set_toast("Master password updated");
+                    }
+                    Err(err) => {
+                        if let UnlockedView::ChangeMasterPassword { error, .. } = &mut ctx.view {
+                            *error = Some(err);
                         }
+                        self.screen = Some(Screen::Unlocked {
+                            vault,
+                            vault_path: ctx.vault_path,
+                            session_password: ctx.session_password,
+                            view: ctx.view,
+                            last_activity: Instant::now(),
+                            upgrade_banner_dismissed: ctx.upgrade_banner_dismissed,
+                        });
                     }
                 }
                 Task::none()
             }
             Message::NavigateToVersions => {
                 if let Some(Screen::Unlocked { vault, view, .. }) = &mut self.screen {
+                    let (return_query, return_filter, return_selected) = match view {
+                        UnlockedView::Browse {
+                            query,
+                            filter,
+                            selected,
+                            ..
+                        } => (query.clone(), *filter, selected.clone()),
+                        _ => (String::new(), HealthFilter::All, None),
+                    };
                     let (versions, error) = match vault.list_versions() {
                         Ok(v) => (v, None),
                         Err(e) => (Vec::new(), Some(e)),
@@ -748,9 +1711,34 @@ impl SekretsApp {
                     *view = UnlockedView::Versions {
                         versions,
                         selected_version: None,
-                        version_password: String::new(),
+                        version_password: Zeroizing::new(String::new()),
+                        show_password: false,
+                        return_query,
+                        return_filter,
+                        return_selected,
                         error,
                     };
+                }
+                Task::none()
+            }
+            Message::VersionSelected(n) => {
+                if let Some(Screen::Unlocked {
+                    view:
+                        UnlockedView::Versions {
+                            selected_version,
+                            version_password,
+                            error,
+                            ..
+                        },
+                    ..
+                }) = &mut self.screen
+                {
+                    if *selected_version != Some(n) {
+                        *selected_version = Some(n);
+                        *version_password = Zeroizing::new(String::new());
+                        *error = None;
+                    }
+                    return text_input::focus(views::version_password_id());
                 }
                 Task::none()
             }
@@ -758,56 +1746,549 @@ impl SekretsApp {
                 if let Some(Screen::Unlocked {
                     view:
                         UnlockedView::Versions {
-                            version_password, ..
+                            version_password,
+                            error,
+                            ..
                         },
                     ..
                 }) = &mut self.screen
                 {
-                    *version_password = v;
+                    *version_password = Zeroizing::new(v);
+                    *error = None;
+                }
+                Task::none()
+            }
+            Message::ToggleVersionShowPassword => {
+                if let Some(Screen::Unlocked {
+                    view: UnlockedView::Versions { show_password, .. },
+                    ..
+                }) = &mut self.screen
+                {
+                    *show_password = !*show_password;
                 }
                 Task::none()
             }
             Message::SwitchVersionRequested(n) => {
                 if let Some(Screen::Unlocked {
-                    vault,
                     view:
                         UnlockedView::Versions {
                             selected_version,
                             version_password,
+                            error,
                             ..
                         },
                     ..
                 }) = &mut self.screen
                 {
                     *selected_version = Some(n);
-                    let result = vault.switch_version(n, version_password);
-                    return Task::perform(async move { result }, Message::SwitchVersionCompleted);
+                    if version_password.is_empty() {
+                        *error = Some(VaultError::Validation(
+                            "Enter the master password for this snapshot.".to_string(),
+                        ));
+                        return Task::none();
+                    }
+                } else {
+                    return Task::none();
+                }
+
+                let Some(state) = self.take_unlocked() else {
+                    return Task::none();
+                };
+                let pw = match &state.view {
+                    UnlockedView::Versions {
+                        version_password, ..
+                    } => version_password.clone(),
+                    _ => unreachable!(),
+                };
+                let vault = self.begin_working(state, WorkingKind::SwitchingVersion);
+                run_blocking(
+                    move || {
+                        let mut v = vault;
+                        let res = v.switch_version(n, &pw);
+                        (v, res)
+                    },
+                    |(v, res)| Message::SwitchVersionCompleted(v, res),
+                )
+            }
+            Message::SwitchVersionCompleted(vault, result) => {
+                let Some(mut ctx) = self.take_working(WorkingKind::SwitchingVersion) else {
+                    return Task::none();
+                };
+                match result {
+                    Ok(()) => {
+                        self.screen = Some(unlocked_browse(
+                            vault,
+                            ctx.vault_path,
+                            ctx.session_password,
+                            ctx.upgrade_banner_dismissed,
+                            None,
+                        ));
+                        self.set_toast("Restored vault from snapshot");
+                    }
+                    Err(err) => {
+                        if let UnlockedView::Versions { error, .. } = &mut ctx.view {
+                            *error = Some(err);
+                        }
+                        self.screen = Some(Screen::Unlocked {
+                            vault,
+                            vault_path: ctx.vault_path,
+                            session_password: ctx.session_password,
+                            view: ctx.view,
+                            last_activity: Instant::now(),
+                            upgrade_banner_dismissed: ctx.upgrade_banner_dismissed,
+                        });
+                    }
                 }
                 Task::none()
             }
-            Message::SwitchVersionCompleted(Ok(())) => {
-                if let Some(Screen::Unlocked { view, .. }) = &mut self.screen {
-                    *view = UnlockedView::List {
-                        query: String::new(),
+            Message::NavigateToImportBeforeUnlock => {
+                let prev = self.screen.take();
+                let (return_to_existing_vault, vault_path) = match prev {
+                    Some(Screen::Locked { path, .. }) => (true, path),
+                    Some(Screen::NoVaultFound { path, .. }) => (false, path),
+                    other => {
+                        self.screen = other;
+                        return Task::none();
+                    }
+                };
+                self.screen = Some(Screen::ImportBeforeUnlock {
+                    return_to_existing_vault,
+                    vault_path,
+                    source_path: String::new(),
+                    password: Zeroizing::new(String::new()),
+                    show_password: false,
+                    error: None,
+                    importing: false,
+                });
+                Task::none()
+            }
+            Message::NavigateToImport => {
+                if let Some(Screen::Unlocked {
+                    view,
+                    session_password,
+                    ..
+                }) = &mut self.screen
+                {
+                    let (return_query, return_filter, return_selected) = match view {
+                        UnlockedView::Browse {
+                            query,
+                            filter,
+                            selected,
+                            ..
+                        } => (query.clone(), *filter, selected.clone()),
+                        _ => (String::new(), HealthFilter::All, None),
+                    };
+                    *view = UnlockedView::Import {
+                        source_path: String::new(),
+                        password: Zeroizing::new(String::new()),
+                        show_password: false,
+                        use_current_password: session_password.is_some(),
+                        mode: ImportMode::Merge,
+                        return_query,
+                        return_filter,
+                        return_selected,
+                        error: None,
                     };
                 }
                 Task::none()
             }
-            Message::SwitchVersionCompleted(Err(err)) => {
+            Message::ImportBrowseClicked => Task::perform(
+                async {
+                    rfd::AsyncFileDialog::new()
+                        .add_filter("Sekrets Vault", &["enc"])
+                        .pick_file()
+                        .await
+                        .map(|handle| handle.path().to_path_buf())
+                },
+                Message::ImportFilePicked,
+            ),
+            Message::ImportFilePicked(Some(picked)) => {
+                let picked_str = picked.display().to_string();
+                match &mut self.screen {
+                    Some(Screen::ImportBeforeUnlock {
+                        source_path, error, ..
+                    }) => {
+                        *source_path = picked_str;
+                        *error = None;
+                        return text_input::focus(views::import_password_id());
+                    }
+                    Some(Screen::Unlocked {
+                        view:
+                            UnlockedView::Import {
+                                source_path,
+                                use_current_password,
+                                error,
+                                ..
+                            },
+                        session_password,
+                        ..
+                    }) => {
+                        *source_path = picked_str;
+                        *error = None;
+                        if !(*use_current_password && session_password.is_some()) {
+                            return text_input::focus(views::import_password_id());
+                        }
+                    }
+                    _ => {}
+                }
+                Task::none()
+            }
+            Message::ImportFilePicked(None) => Task::none(),
+            Message::ImportPathChanged(p) => {
+                match &mut self.screen {
+                    Some(Screen::ImportBeforeUnlock {
+                        source_path,
+                        error,
+                        importing,
+                        ..
+                    }) if !*importing => {
+                        *source_path = p;
+                        *error = None;
+                    }
+                    Some(Screen::Unlocked {
+                        view:
+                            UnlockedView::Import {
+                                source_path, error, ..
+                            },
+                        ..
+                    }) => {
+                        *source_path = p;
+                        *error = None;
+                    }
+                    _ => {}
+                }
+                Task::none()
+            }
+            Message::ImportPasswordChanged(pw) => {
+                match &mut self.screen {
+                    Some(Screen::ImportBeforeUnlock {
+                        password,
+                        error,
+                        importing,
+                        ..
+                    }) if !*importing => {
+                        *password = Zeroizing::new(pw);
+                        *error = None;
+                    }
+                    Some(Screen::Unlocked {
+                        view:
+                            UnlockedView::Import {
+                                password, error, ..
+                            },
+                        ..
+                    }) => {
+                        *password = Zeroizing::new(pw);
+                        *error = None;
+                    }
+                    _ => {}
+                }
+                Task::none()
+            }
+            Message::ToggleImportShowPassword => {
+                match &mut self.screen {
+                    Some(Screen::ImportBeforeUnlock { show_password, .. }) => {
+                        *show_password = !*show_password;
+                    }
+                    Some(Screen::Unlocked {
+                        view: UnlockedView::Import { show_password, .. },
+                        ..
+                    }) => {
+                        *show_password = !*show_password;
+                    }
+                    _ => {}
+                }
+                Task::none()
+            }
+            Message::ImportUseCurrentPasswordToggled(use_current) => {
                 if let Some(Screen::Unlocked {
-                    view: UnlockedView::Versions { error, .. },
+                    view:
+                        UnlockedView::Import {
+                            use_current_password,
+                            password,
+                            error,
+                            ..
+                        },
                     ..
                 }) = &mut self.screen
                 {
-                    *error = Some(err);
+                    *use_current_password = use_current;
+                    *error = None;
+                    if use_current {
+                        *password = Zeroizing::new(String::new());
+                    }
+                }
+                Task::none()
+            }
+            Message::ImportModeSelected(selected_mode) => {
+                if let Some(Screen::Unlocked {
+                    view: UnlockedView::Import { mode, .. },
+                    ..
+                }) = &mut self.screen
+                {
+                    *mode = selected_mode;
+                }
+                Task::none()
+            }
+            Message::ImportSubmitted => match &mut self.screen {
+                Some(Screen::ImportBeforeUnlock {
+                    vault_path,
+                    source_path,
+                    password,
+                    error,
+                    importing,
+                    ..
+                }) => {
+                    if *importing {
+                        return Task::none();
+                    }
+                    let trimmed = source_path.trim().to_string();
+                    if trimmed.is_empty() {
+                        *error = Some("Select or enter the path to an .enc file.".to_string());
+                        return Task::none();
+                    }
+                    if password.is_empty() {
+                        *error = Some("Enter the master password for this .enc file.".to_string());
+                        return Task::none();
+                    }
+                    *error = None;
+                    *importing = true;
+                    let pw = password.clone();
+                    let fallback = vault_path.clone();
+                    run_blocking(
+                        move || {
+                            Vault::import_as_new_vault(Path::new(&trimmed), &pw)
+                                .map(|(v, s)| (v, s, Vault::locate().unwrap_or(fallback)))
+                        },
+                        Message::ImportBeforeUnlockCompleted,
+                    )
+                }
+                Some(Screen::Unlocked {
+                    view:
+                        UnlockedView::Import {
+                            source_path,
+                            password,
+                            use_current_password,
+                            error,
+                            ..
+                        },
+                    session_password,
+                    ..
+                }) => {
+                    let trimmed = source_path.trim().to_string();
+                    if trimmed.is_empty() {
+                        *error = Some("Select or enter the path to an .enc file.".to_string());
+                        return Task::none();
+                    }
+                    let effective_pw = if *use_current_password {
+                        match session_password {
+                            Some(sp) => sp.clone(),
+                            None => password.clone(),
+                        }
+                    } else {
+                        password.clone()
+                    };
+                    if effective_pw.is_empty() {
+                        *error = Some("Enter the master password for this .enc file.".to_string());
+                        return Task::none();
+                    }
+
+                    let Some(state) = self.take_unlocked() else {
+                        return Task::none();
+                    };
+
+                    let mode = match &state.view {
+                        UnlockedView::Import { mode, .. } => *mode,
+                        _ => ImportMode::Merge,
+                    };
+
+                    let vault = self.begin_working(state, WorkingKind::ImportingVault);
+
+                    run_blocking(
+                        move || {
+                            let mut v = vault;
+                            let res = v.import_file(Path::new(&trimmed), &effective_pw, mode);
+                            (v, res)
+                        },
+                        |(v, res)| Message::ImportUnlockedCompleted(v, res),
+                    )
+                }
+                _ => Task::none(),
+            },
+            Message::ImportBeforeUnlockCompleted(Ok((vault, summary, vault_path))) => {
+                let session_password = match self.screen.take() {
+                    Some(Screen::ImportBeforeUnlock { password, .. }) => Some(password),
+                    other => {
+                        self.screen = other;
+                        None
+                    }
+                };
+                self.screen = Some(unlocked_browse(
+                    vault,
+                    vault_path,
+                    session_password,
+                    false,
+                    None,
+                ));
+                self.set_toast(format_import_toast(&summary, None));
+                Task::none()
+            }
+            Message::ImportBeforeUnlockCompleted(Err(err)) => {
+                if let Some(Screen::ImportBeforeUnlock {
+                    error, importing, ..
+                }) = &mut self.screen
+                {
+                    *error = Some(err.to_string());
+                    *importing = false;
+                }
+                Task::none()
+            }
+            Message::ImportUnlockedCompleted(vault, result) => {
+                let Some(mut ctx) = self.take_working(WorkingKind::ImportingVault) else {
+                    return Task::none();
+                };
+                match result {
+                    Ok(summary) => {
+                        let mode = match &ctx.view {
+                            UnlockedView::Import { mode, .. } => *mode,
+                            _ => ImportMode::Merge,
+                        };
+                        self.screen = Some(unlocked_browse(
+                            vault,
+                            ctx.vault_path,
+                            ctx.session_password,
+                            ctx.upgrade_banner_dismissed,
+                            None,
+                        ));
+                        self.set_toast(format_import_toast(&summary, Some(mode)));
+                    }
+                    Err(err) => {
+                        if let UnlockedView::Import { error, .. } = &mut ctx.view {
+                            *error = Some(err.to_string());
+                        }
+                        self.screen = Some(Screen::Unlocked {
+                            vault,
+                            vault_path: ctx.vault_path,
+                            session_password: ctx.session_password,
+                            view: ctx.view,
+                            last_activity: Instant::now(),
+                            upgrade_banner_dismissed: ctx.upgrade_banner_dismissed,
+                        });
+                    }
+                }
+                Task::none()
+            }
+            Message::ImportCancelled => self.cancel_current_subview(),
+            Message::ShortcutFocusSearch => {
+                if matches!(
+                    self.screen,
+                    Some(Screen::Unlocked {
+                        view: UnlockedView::Browse { .. },
+                        ..
+                    })
+                ) {
+                    return text_input::focus(views::search_input_id());
+                }
+                Task::none()
+            }
+            Message::ShortcutNewCredential => {
+                if matches!(
+                    self.screen,
+                    Some(Screen::Unlocked {
+                        view: UnlockedView::Browse { .. },
+                        ..
+                    })
+                ) {
+                    return self.update(Message::NavigateToAdd);
+                }
+                Task::none()
+            }
+            Message::EscapePressed => {
+                if let Some(Screen::Unlocked {
+                    view:
+                        UnlockedView::Browse {
+                            query,
+                            filter,
+                            selected,
+                            revealed,
+                            history_revealed,
+                            copied_feedback,
+                        },
+                    ..
+                }) = &mut self.screen
+                {
+                    if !query.is_empty() {
+                        query.clear();
+                    } else if *filter != HealthFilter::All {
+                        *filter = HealthFilter::All;
+                    } else if selected.is_some() {
+                        *selected = None;
+                        *revealed = false;
+                        history_revealed.clear();
+                        *copied_feedback = None;
+                    }
+                    return Task::none();
+                }
+                self.cancel_current_subview()
+            }
+            Message::FocusCycle { reverse } => {
+                if reverse {
+                    iced::widget::focus_previous()
+                } else {
+                    iced::widget::focus_next()
+                }
+            }
+            Message::SelectAdjacentCredential(delta) => {
+                if let Some(Screen::Unlocked {
+                    vault,
+                    view:
+                        UnlockedView::Browse {
+                            query,
+                            filter,
+                            selected,
+                            revealed,
+                            history_revealed,
+                            copied_feedback,
+                        },
+                    ..
+                }) = &mut self.screen
+                {
+                    let health = vault.health_summary();
+                    let list = views::workspace::filter_credentials(vault, query, *filter, &health);
+                    if list.is_empty() {
+                        return Task::none();
+                    }
+                    let next_idx = match selected {
+                        None => {
+                            if delta >= 0 {
+                                0
+                            } else {
+                                list.len() - 1
+                            }
+                        }
+                        Some((acc, user)) => {
+                            let cur = list
+                                .iter()
+                                .position(|c| &c.account == acc && &c.username == user);
+                            match cur {
+                                Some(i) => {
+                                    let len = list.len() as isize;
+                                    (i as isize + delta).clamp(0, len - 1) as usize
+                                }
+                                None => 0,
+                            }
+                        }
+                    };
+                    let target = list[next_idx];
+                    *selected = Some((target.account.clone(), target.username.clone()));
+                    *revealed = false;
+                    history_revealed.clear();
+                    *copied_feedback = None;
                 }
                 Task::none()
             }
             Message::ClipboardCheckedForClear { expected, current } => {
-                // Only wipe if the clipboard still holds what this app put there — the
-                // user may have copied something unrelated in the meantime, and clobbering
-                // that is exactly what the spec forbids.
                 if current.as_deref() == Some(expected.as_str()) {
+                    self.set_toast("Clipboard cleared");
                     return iced::clipboard::write(String::new());
                 }
                 Task::none()
@@ -815,32 +2296,68 @@ impl SekretsApp {
             Message::Tick => {
                 let now = Instant::now();
 
-                // Every screen that holds (or has in flight) a decrypted vault ticks.
-                let last_activity = match &self.screen {
-                    Some(Screen::Unlocked { last_activity, .. })
-                    | Some(Screen::MigrationPrompt { last_activity, .. })
-                    | Some(Screen::Migrating { last_activity }) => *last_activity,
-                    _ => return Task::none(),
-                };
-
-                if should_lock(last_activity, now, AUTO_LOCK_TIMEOUT) {
-                    self.screen = Some(locked_screen());
-                    return Task::none();
+                if let Some((_, created_at)) = &self.toast {
+                    if now.duration_since(*created_at) >= TOAST_DURATION {
+                        self.toast = None;
+                    }
                 }
 
-                let expected = match &mut self.screen {
-                    Some(Screen::Unlocked {
-                        clipboard_copied_at,
-                        ..
-                    }) => match clipboard_copied_at {
-                        Some((copied_at, _))
-                            if should_clear_clipboard(*copied_at, now, CLIPBOARD_CLEAR_DELAY) =>
-                        {
-                            // Taken here so the read-back is issued exactly once.
-                            clipboard_copied_at.take().map(|(_, password)| password)
+                if let Some(Screen::Unlocked {
+                    view:
+                        UnlockedView::Browse {
+                            copied_feedback, ..
+                        },
+                    ..
+                }) = &mut self.screen
+                {
+                    if let Some((_, copied_at)) = copied_feedback {
+                        if now.duration_since(*copied_at) >= COPY_FEEDBACK_DURATION {
+                            *copied_feedback = None;
                         }
-                        _ => None,
-                    },
+                    }
+                }
+
+                let lock_target = match &self.screen {
+                    Some(Screen::Unlocked {
+                        vault_path,
+                        last_activity,
+                        ..
+                    })
+                    | Some(Screen::MigrationPrompt {
+                        vault_path,
+                        last_activity,
+                        ..
+                    })
+                    | Some(Screen::Migrating {
+                        vault_path,
+                        last_activity,
+                        ..
+                    })
+                    | Some(Screen::Working {
+                        vault_path,
+                        last_activity,
+                        ..
+                    }) if should_lock(*last_activity, now, AUTO_LOCK_TIMEOUT) => {
+                        Some(vault_path.clone())
+                    }
+                    _ => None,
+                };
+
+                if let Some(path) = lock_target {
+                    self.screen = Some(locked_screen(
+                        path,
+                        Some("Vault auto-locked after 5 minutes of inactivity.".to_string()),
+                    ));
+                }
+
+                let expected = match &self.clipboard_copied_at {
+                    Some((copied_at, _))
+                        if should_clear_clipboard(*copied_at, now, CLIPBOARD_CLEAR_DELAY) =>
+                    {
+                        self.clipboard_copied_at
+                            .take()
+                            .map(|(_, secret)| (*secret).clone())
+                    }
                     _ => None,
                 };
 
@@ -857,462 +2374,226 @@ impl SekretsApp {
         }
     }
 
+    fn view_unlocked_body<'a>(
+        &'a self,
+        view: &'a UnlockedView,
+        vault: Option<&'a Vault>,
+        session_password: Option<&'a Zeroizing<String>>,
+        upgrade_banner_dismissed: bool,
+        busy: bool,
+    ) -> Element<'a, Message> {
+        match view {
+            UnlockedView::Browse {
+                query,
+                filter,
+                selected,
+                revealed,
+                history_revealed,
+                copied_feedback,
+            } => match vault {
+                Some(v) => views::workspace::view_workspace(
+                    v,
+                    query,
+                    *filter,
+                    selected.as_ref(),
+                    *revealed,
+                    history_revealed,
+                    copied_feedback.map(|(target, _)| target),
+                    upgrade_banner_dismissed,
+                    self.theme_mode,
+                ),
+                None => views::centered_message("Upgrading vault to Quantum-Hardened v2…"),
+            },
+            UnlockedView::Edit {
+                key,
+                account,
+                username,
+                password,
+                show_password,
+                generator,
+                error,
+                ..
+            } => views::forms::view_edit(
+                key.as_ref(),
+                account,
+                username,
+                password,
+                *show_password,
+                *generator,
+                error.as_ref(),
+                busy,
+                self.theme_mode,
+            ),
+            UnlockedView::DeleteConfirm { key, error, .. } => {
+                views::forms::view_delete_confirm(key, error.as_ref(), busy, self.theme_mode)
+            }
+            UnlockedView::ChangeMasterPassword {
+                new,
+                confirm,
+                show_new,
+                show_confirm,
+                error,
+                ..
+            } => views::forms::view_change_master_password(
+                new,
+                confirm,
+                *show_new,
+                *show_confirm,
+                error.as_ref(),
+                busy,
+                self.theme_mode,
+            ),
+            UnlockedView::Versions {
+                versions,
+                selected_version,
+                version_password,
+                show_password,
+                error,
+                ..
+            } => views::versions::view_versions(
+                versions,
+                *selected_version,
+                version_password,
+                *show_password,
+                error.as_ref(),
+                busy,
+                self.theme_mode,
+            ),
+            UnlockedView::Import {
+                source_path,
+                password,
+                show_password,
+                use_current_password,
+                mode,
+                error,
+                ..
+            } => views::import::view_import_unlocked(
+                source_path,
+                password,
+                *show_password,
+                *use_current_password,
+                session_password.is_some(),
+                *mode,
+                error.as_deref(),
+                busy,
+                self.theme_mode,
+            ),
+        }
+    }
+
     pub fn view(&self) -> Element<'_, Message> {
-        match &self.screen {
-            Some(Screen::Locating) => centered_message("Looking for your sekrets file…"),
+        let main_view: Element<'_, Message> = match &self.screen {
+            Some(Screen::Locating) => views::centered_message("Looking for your sekrets file…"),
             Some(Screen::NoVaultFound {
                 path,
                 password,
                 confirm,
+                show_password,
+                show_confirm,
                 error,
                 creating,
-            }) => {
-                let mut col = column![
-                    text("Create your vault").size(style::TITLE_SIZE),
-                    text(format!("No sekrets file found at {}.", path.display()))
-                        .size(style::CAPTION_SIZE)
-                        .style(style::muted_text),
-                    text("Choose a master password to protect it.").size(style::BODY_SIZE),
-                    text_input("Master password", password)
-                        .on_input(Message::CreatePasswordChanged)
-                        .padding(style::SPACE_SM)
-                        .secure(true),
-                    text_input("Confirm master password", confirm)
-                        .on_input(Message::CreateConfirmChanged)
-                        .padding(style::SPACE_SM)
-                        .secure(true),
-                ]
-                .spacing(style::SPACE_MD);
-                if let Some(err) = error {
-                    col = col.push(text(err).size(style::CAPTION_SIZE).style(style::danger_text));
-                }
-                col = col.push(primary_button(
-                    if *creating { "Creating…" } else { "Create vault" },
-                    Message::CreateSubmitted,
-                ));
-                card_screen(col)
-            }
-            Some(Screen::Locked {
+            }) => views::auth::view_no_vault_found(
+                path,
                 password,
-                error,
-                unlocking,
-                ..
-            }) => {
-                let mut col = column![
-                    text("Unlock your vault").size(style::TITLE_SIZE),
-                    text("Enter your master password to continue.")
-                        .size(style::BODY_SIZE)
-                        .style(style::muted_text),
-                    text_input("Master password", password)
-                        .on_input(Message::PasswordChanged)
-                        .on_submit(Message::UnlockSubmitted)
-                        .padding(style::SPACE_SM)
-                        .secure(true),
-                ]
-                .spacing(style::SPACE_MD);
-                if let Some(err) = error {
-                    col = col.push(text(err.to_string()).size(style::CAPTION_SIZE).style(style::danger_text));
-                }
-                col = col.push(primary_button(
-                    if *unlocking { "Unlocking…" } else { "Unlock" },
-                    Message::UnlockSubmitted,
-                ));
-                card_screen(col)
-            }
-            Some(Screen::Unlocked {
-                vault,
-                view: UnlockedView::List { query },
-                ..
-            }) => {
-                let results = vault.search(query);
-                let header = top_bar(
-                    "Sekrets",
-                    vec![
-                        ghost("Change master password", Message::NavigateToChangeMasterPassword),
-                        ghost("Versions", Message::NavigateToVersions),
-                    ],
-                );
-
-                let mut rows = column![].spacing(style::SPACE_XS);
-                if results.is_empty() {
-                    let message = if query.is_empty() {
-                        "No credentials yet. Add your first one to get started."
-                    } else {
-                        "No matches for your search."
-                    };
-                    rows = rows.push(
-                        text(message)
-                            .size(style::BODY_SIZE)
-                            .style(style::muted_text),
-                    );
-                } else {
-                    for cred in results {
-                        rows = rows.push(
-                            button(
-                                row![
-                                    column![
-                                        text(cred.account.clone()).size(style::BODY_SIZE),
-                                        text(cred.username.clone())
-                                            .size(style::CAPTION_SIZE)
-                                            .style(style::muted_text),
-                                    ]
-                                    .spacing(2),
-                                    Space::with_width(Length::Fill),
-                                    text("›").size(style::HEADING_SIZE).style(style::muted_text),
-                                ]
-                                .align_y(Alignment::Center),
-                            )
-                            .on_press(Message::CredentialSelected(
-                                cred.account.clone(),
-                                cred.username.clone(),
-                            ))
-                            .width(Length::Fill)
-                            .padding([style::SPACE_SM, style::SPACE_MD])
-                            .style(style::list_row),
-                        );
-                    }
-                }
-
-                let content = column![
-                    row![
-                        text_input("Search accounts or usernames", query)
-                            .on_input(Message::SearchChanged)
-                            .padding(style::SPACE_SM)
-                            .width(Length::Fill),
-                        button(text("Add credential"))
-                            .on_press(Message::NavigateToAdd)
-                            .padding([style::SPACE_SM, style::SPACE_MD])
-                            .style(button::primary),
-                    ]
-                    .spacing(style::SPACE_SM)
-                    .align_y(Alignment::Center),
-                    scrollable(rows).height(Length::Fill),
-                ]
-                .spacing(style::SPACE_LG)
-                .padding(style::SPACE_LG);
-
-                column![header, content].into()
-            }
-            Some(Screen::Unlocked {
-                vault,
-                view: UnlockedView::Detail { key, revealed },
-                ..
-            }) => {
-                let creds = vault.search(&key.0);
-                let cred = creds.iter().find(|c| c.username == key.1);
-                match cred {
-                    Some(cred) => {
-                        let password_display = if *revealed {
-                            cred.password.clone()
-                        } else {
-                            "••••••••••••".to_string()
-                        };
-
-                        let chip = container(
-                            row![
-                                text(password_display)
-                                    .font(Font::MONOSPACE)
-                                    .size(style::PASSWORD_SIZE)
-                                    .width(Length::Fill),
-                                ghost(
-                                    if *revealed { "Hide" } else { "Show" },
-                                    Message::RevealToggled
-                                ),
-                                button(text("Copy"))
-                                    .on_press(Message::CopyPassword(cred.password.clone()))
-                                    .padding([style::SPACE_XS, style::SPACE_SM])
-                                    .style(button::secondary),
-                            ]
-                            .spacing(style::SPACE_SM)
-                            .align_y(Alignment::Center),
-                        )
-                        .padding(style::SPACE_MD)
-                        .width(Length::Fill)
-                        .style(style::password_chip);
-
-                        let mut col = column![
-                            top_bar(cred.account.clone(), vec![ghost("Back", Message::NavigateToList)]),
-                            column![
-                                text(cred.account.clone()).size(style::TITLE_SIZE),
-                                text(cred.username.clone())
-                                    .size(style::BODY_SIZE)
-                                    .style(style::muted_text),
-                                chip,
-                                row![
-                                    button(text("Edit"))
-                                        .on_press(Message::NavigateToEdit(
-                                            cred.account.clone(),
-                                            cred.username.clone()
-                                        ))
-                                        .padding([style::SPACE_XS, style::SPACE_MD])
-                                        .style(button::secondary),
-                                    button(text("Delete"))
-                                        .on_press(Message::DeleteRequested(
-                                            cred.account.clone(),
-                                            cred.username.clone()
-                                        ))
-                                        .padding([style::SPACE_XS, style::SPACE_MD])
-                                        .style(button::danger),
-                                ]
-                                .spacing(style::SPACE_SM),
-                                text("Password history").size(style::HEADING_SIZE),
-                            ]
-                            .spacing(style::SPACE_MD)
-                            .padding(style::SPACE_LG),
-                        ];
-
-                        if cred.history.is_empty() {
-                            col = col.push(
-                                container(
-                                    text("No previous passwords recorded.")
-                                        .size(style::CAPTION_SIZE)
-                                        .style(style::muted_text),
-                                )
-                                .padding([0.0, style::SPACE_LG]),
-                            );
-                        } else {
-                            let mut history = column![].spacing(style::SPACE_XS);
-                            for (i, entry) in cred.history.iter().enumerate() {
-                                history = history.push(
-                                    row![
-                                        text(format!("v{}", i + 1))
-                                            .font(Font::MONOSPACE)
-                                            .size(style::CAPTION_SIZE)
-                                            .style(style::muted_text),
-                                        text("••••••••").font(Font::MONOSPACE).size(style::CAPTION_SIZE),
-                                        Space::with_width(Length::Fill),
-                                        text(entry.format_ts_local())
-                                            .size(style::CAPTION_SIZE)
-                                            .style(style::muted_text),
-                                    ]
-                                    .spacing(style::SPACE_SM),
-                                );
-                            }
-                            col = col.push(container(history).padding([0.0, style::SPACE_LG]));
-                        }
-                        col.into()
-                    }
-                    None => centered_message("Credential not found."),
-                }
-            }
-            Some(Screen::Unlocked {
-                view:
-                    UnlockedView::Edit {
-                        key,
-                        account,
-                        username,
-                        password,
-                        error,
-                    },
-                ..
-            }) => {
-                let strength = if password.is_empty() {
-                    None
-                } else if sekrets_core::secrets::password_generator::is_password_strong(password) {
-                    Some((true, "Strong password"))
-                } else {
-                    Some((false, "Weak — consider a longer or more complex password"))
-                };
-
-                let mut col = column![
-                    text(if key.is_some() { "Edit credential" } else { "Add credential" })
-                        .size(style::TITLE_SIZE),
-                    text_input("Account", account)
-                        .on_input(Message::EditAccountChanged)
-                        .padding(style::SPACE_SM),
-                    text_input("Username", username)
-                        .on_input(Message::EditUsernameChanged)
-                        .padding(style::SPACE_SM),
-                    row![
-                        text_input("Password", password)
-                            .on_input(Message::EditPasswordChanged)
-                            .padding(style::SPACE_SM)
-                            .font(Font::MONOSPACE)
-                            .width(Length::Fill)
-                            .secure(true),
-                        button(text("Generate"))
-                            .on_press(Message::GeneratePassword)
-                            .padding(style::SPACE_SM)
-                            .style(button::secondary),
-                    ]
-                    .spacing(style::SPACE_SM),
-                ]
-                .spacing(style::SPACE_MD);
-                if let Some((is_strong, message)) = strength {
-                    let style_fn = if is_strong { style::success_text } else { style::danger_text };
-                    col = col.push(text(message).size(style::CAPTION_SIZE).style(style_fn));
-                }
-                if let Some(err) = error {
-                    col = col.push(text(err.to_string()).size(style::CAPTION_SIZE).style(style::danger_text));
-                }
-                col = col.push(
-                    row![
-                        button(text("Save").width(Length::Fill).center())
-                            .on_press(Message::EditSubmitted)
-                            .padding(style::SPACE_SM)
-                            .width(Length::Fill)
-                            .style(button::primary),
-                        ghost("Cancel", Message::NavigateToList),
-                    ]
-                    .spacing(style::SPACE_MD)
-                    .align_y(Alignment::Center),
-                );
-                card_screen(col)
-            }
-            Some(Screen::Unlocked {
-                view: UnlockedView::DeleteConfirm { key, error },
-                ..
-            }) => {
-                let mut col = column![
-                    text("Delete credential?").size(style::TITLE_SIZE),
-                    text(format!(
-                        "This removes {} — {} permanently. This can't be undone.",
-                        key.0, key.1
-                    ))
-                    .size(style::BODY_SIZE)
-                    .style(style::muted_text),
-                ]
-                .spacing(style::SPACE_MD);
-                if let Some(err) = error {
-                    col = col.push(text(err.to_string()).size(style::CAPTION_SIZE).style(style::danger_text));
-                }
-                col = col.push(
-                    row![
-                        button(text("Delete").width(Length::Fill).center())
-                            .on_press(Message::DeleteConfirmed)
-                            .padding(style::SPACE_SM)
-                            .width(Length::Fill)
-                            .style(button::danger),
-                        ghost("Cancel", Message::DeleteCancelled),
-                    ]
-                    .spacing(style::SPACE_MD)
-                    .align_y(Alignment::Center),
-                );
-                card_screen(col)
-            }
-            Some(Screen::Unlocked {
-                view:
-                    UnlockedView::ChangeMasterPassword {
-                        new,
-                        confirm,
-                        error,
-                    },
-                ..
-            }) => {
-                let mut col = column![
-                    text("Change master password").size(style::TITLE_SIZE),
-                    text_input("New master password", new)
-                        .on_input(Message::ChangeMpNewChanged)
-                        .padding(style::SPACE_SM)
-                        .secure(true),
-                    text_input("Confirm new master password", confirm)
-                        .on_input(Message::ChangeMpConfirmChanged)
-                        .padding(style::SPACE_SM)
-                        .secure(true),
-                ]
-                .spacing(style::SPACE_MD);
-                if let Some(err) = error {
-                    col = col.push(text(err.to_string()).size(style::CAPTION_SIZE).style(style::danger_text));
-                }
-                col = col.push(
-                    row![
-                        button(text("Change password").width(Length::Fill).center())
-                            .on_press(Message::ChangeMpSubmitted)
-                            .padding(style::SPACE_SM)
-                            .width(Length::Fill)
-                            .style(button::primary),
-                        ghost("Cancel", Message::NavigateToList),
-                    ]
-                    .spacing(style::SPACE_MD)
-                    .align_y(Alignment::Center),
-                );
-                card_screen(col)
-            }
-            Some(Screen::Unlocked {
-                view:
-                    UnlockedView::Versions {
-                        versions,
-                        version_password,
-                        error,
-                        ..
-                    },
-                ..
-            }) => {
-                let header = top_bar("Version history", vec![ghost("Back", Message::NavigateToList)]);
-
-                let mut rows = column![].spacing(style::SPACE_XS);
-                if versions.is_empty() {
-                    rows = rows.push(
-                        text("No earlier versions saved yet.")
-                            .size(style::BODY_SIZE)
-                            .style(style::muted_text),
-                    );
-                }
-                for v in versions {
-                    rows = rows.push(
-                        container(
-                            row![
-                                column![
-                                    text(format!("Version {}", v.number)).size(style::BODY_SIZE),
-                                    // The modified time, not the number, is what identifies a
-                                    // restore point: numbers shift on every snapshot rotation.
-                                    text(v.format_modified_local())
-                                        .size(style::CAPTION_SIZE)
-                                        .style(style::muted_text),
-                                ]
-                                .spacing(2),
-                                Space::with_width(Length::Fill),
-                                button(text("Switch to this version"))
-                                    .on_press(Message::SwitchVersionRequested(v.number))
-                                    .padding([style::SPACE_XS, style::SPACE_SM])
-                                    .style(button::secondary),
-                            ]
-                            .align_y(Alignment::Center),
-                        )
-                        .padding(style::SPACE_SM)
-                        .width(Length::Fill)
-                        .style(style::card),
-                    );
-                }
-
-                let mut content = column![
-                    scrollable(rows.spacing(style::SPACE_SM)).height(Length::Fill),
-                    text_input("Password for the selected version", version_password)
-                        .on_input(Message::SwitchVersionPasswordChanged)
-                        .padding(style::SPACE_SM)
-                        .secure(true),
-                ]
-                .spacing(style::SPACE_MD)
-                .padding(style::SPACE_LG);
-                if let Some(err) = error {
-                    content = content.push(text(err.to_string()).size(style::CAPTION_SIZE).style(style::danger_text));
-                }
-
-                column![header, content].into()
-            }
-            Some(Screen::Migrating { .. }) => centered_message("Upgrading your sekrets file…"),
-            Some(Screen::MigrationPrompt { .. }) => card_screen(
-                column![
-                    text("Your sekrets file uses an older format.").size(style::TITLE_SIZE),
-                    text(
-                        "It will be upgraded to the new format. A backup of your current file will be saved first."
-                    )
-                    .size(style::BODY_SIZE)
-                    .style(style::muted_text),
-                    row![
-                        button(text("Upgrade now").width(Length::Fill).center())
-                            .on_press(Message::MigrateAccepted)
-                            .padding(style::SPACE_SM)
-                            .width(Length::Fill)
-                            .style(button::primary),
-                        ghost("Not now", Message::MigrateDeclined),
-                    ]
-                    .spacing(style::SPACE_MD)
-                    .align_y(Alignment::Center),
-                ]
-                .spacing(style::SPACE_MD),
+                confirm,
+                *show_password,
+                *show_confirm,
+                error.as_deref(),
+                *creating,
+                self.theme_mode,
             ),
-            None => centered_message(""),
+            Some(Screen::Locked {
+                path,
+                password,
+                show_password,
+                error,
+                notice,
+                unlocking,
+            }) => views::auth::view_locked(
+                path,
+                password,
+                *show_password,
+                error.as_ref(),
+                notice.as_deref(),
+                *unlocking,
+                self.theme_mode,
+            ),
+            Some(Screen::ImportBeforeUnlock {
+                return_to_existing_vault,
+                source_path,
+                password,
+                show_password,
+                error,
+                importing,
+                ..
+            }) => views::import::view_import_before_unlock(
+                *return_to_existing_vault,
+                source_path,
+                password,
+                *show_password,
+                error.as_deref(),
+                *importing,
+                self.theme_mode,
+            ),
+            Some(Screen::MigrationPrompt { vault_path, .. }) => {
+                views::auth::view_migration_prompt(vault_path, self.theme_mode)
+            }
+            Some(Screen::Migrating { .. }) => {
+                views::centered_message("Upgrading your vault to Quantum-Hardened v2…")
+            }
+            Some(Screen::Unlocked {
+                vault,
+                session_password,
+                view,
+                upgrade_banner_dismissed,
+                ..
+            }) => self.view_unlocked_body(
+                view,
+                Some(vault),
+                session_password.as_ref(),
+                *upgrade_banner_dismissed,
+                false,
+            ),
+            Some(Screen::Working {
+                session_password,
+                upgrade_banner_dismissed,
+                op,
+                view,
+                ..
+            }) => {
+                if *op == WorkingKind::UpgradingToV2 {
+                    views::centered_message("Upgrading vault to Quantum-Hardened v2…")
+                } else {
+                    self.view_unlocked_body(
+                        view,
+                        None,
+                        session_password.as_ref(),
+                        *upgrade_banner_dismissed,
+                        true,
+                    )
+                }
+            }
+            None => views::centered_message(""),
+        };
+
+        let remaining_secs = self.clipboard_copied_at.as_ref().map(|(copied_at, _)| {
+            let elapsed = Instant::now().duration_since(*copied_at);
+            CLIPBOARD_CLEAR_DELAY.saturating_sub(elapsed).as_secs()
+        });
+        let toast_text = self.toast.as_ref().map(|(msg, _)| msg.as_str());
+
+        if let Some(bar) = views::status_bar(toast_text, remaining_secs) {
+            column![
+                iced::widget::container(main_view)
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+                bar,
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+        } else {
+            main_view
         }
     }
 }
@@ -1320,24 +2601,40 @@ impl SekretsApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const TEST_PASSWORD: &str = "hunter2";
-
     use futures::StreamExt;
     use iced_runtime::task::into_stream;
     use iced_runtime::Action;
+    use sekrets_core::VaultFormat;
 
-    /// Drives a real `iced::Task` to completion on a blocking executor and returns the
-    /// `Message`s it produced.
-    ///
-    /// This exercises the actual `Task`/future machinery rather than hand-constructing the
-    /// completion message: an executor that silently drops futures (which is exactly what
-    /// iced's "null" backend did here before the `tokio` feature was enabled) yields an
-    /// empty `Vec` and fails these tests.
-    ///
-    /// Only safe for tasks whose actions all resolve on their own. Tasks that ask the
-    /// windowing runtime a question — `iced::clipboard::read()` — park forever on a oneshot
-    /// channel nobody answers; use [`first_action`] for those.
+    const TEST_PASSWORD: &str = "hunter2-strong-test";
+
+    struct TempTestDir(PathBuf);
+
+    impl TempTestDir {
+        fn new(label: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "sekrets_gui_{}_{}_{}",
+                label,
+                std::process::id(),
+                id
+            ));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     fn drive_task(task: Task<Message>) -> Vec<Message> {
         let Some(stream) = into_stream(task) else {
             return Vec::new();
@@ -1354,16 +2651,67 @@ mod tests {
         )
     }
 
-    /// The first runtime `Action` a task emits, without waiting for the rest of the stream.
     fn first_action(task: Task<Message>) -> Option<Action<Message>> {
         let stream = into_stream(task)?;
         futures::executor::block_on(Box::pin(stream).next())
     }
 
+    fn test_vault() -> Vault {
+        Vault::create(TEST_PASSWORD)
+            .or_else(|_| Vault::unlock(TEST_PASSWORD))
+            .expect("vault should be available")
+    }
+
+    fn unlocked_with(view: UnlockedView) -> SekretsApp {
+        let vault = test_vault();
+        let vault_path = Vault::locate().unwrap_or_else(default_vault_path);
+        SekretsApp {
+            screen: Some(Screen::Unlocked {
+                vault,
+                vault_path,
+                session_password: Some(Zeroizing::new(TEST_PASSWORD.to_string())),
+                view,
+                last_activity: Instant::now(),
+                upgrade_banner_dismissed: false,
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn unlocked_app_with_vault(vault: Vault) -> SekretsApp {
+        let vault_path = Vault::locate().unwrap_or_else(default_vault_path);
+        SekretsApp {
+            screen: Some(Screen::Unlocked {
+                vault,
+                vault_path,
+                session_password: Some(Zeroizing::new(TEST_PASSWORD.to_string())),
+                view: browse_view(String::new(), HealthFilter::All, None),
+                last_activity: Instant::now(),
+                upgrade_banner_dismissed: false,
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn assert_on_browse(app: &SekretsApp) {
+        assert!(matches!(
+            app.screen,
+            Some(Screen::Unlocked {
+                view: UnlockedView::Browse { .. },
+                ..
+            })
+        ));
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Startup & Auth
+    // ---------------------------------------------------------------------------------
+
     #[test]
     fn locating_transitions_to_locked_when_vault_found() {
         let mut app = SekretsApp {
             screen: Some(Screen::Locating),
+            ..Default::default()
         };
         let _ = app.update(Message::Located(Some(PathBuf::from("/tmp/sekrets.enc"))));
         assert!(matches!(app.screen, Some(Screen::Locked { .. })));
@@ -1373,508 +2721,398 @@ mod tests {
     fn locating_transitions_to_no_vault_found_when_absent() {
         let mut app = SekretsApp {
             screen: Some(Screen::Locating),
+            ..Default::default()
         };
         let _ = app.update(Message::Located(None));
         assert!(matches!(app.screen, Some(Screen::NoVaultFound { .. })));
     }
 
     #[test]
-    fn password_input_updates_locked_screen_field() {
+    fn password_input_updates_locked_screen_and_clears_stale_error() {
         let mut app = SekretsApp {
             screen: Some(Screen::Locked {
                 path: PathBuf::from("/tmp/sekrets.enc"),
-                password: String::new(),
-                error: None,
+                password: Zeroizing::new(String::new()),
+                show_password: false,
+                error: Some(VaultError::WrongPassword),
+                notice: None,
                 unlocking: false,
             }),
+            ..Default::default()
         };
         let _ = app.update(Message::PasswordChanged("hunter2".to_string()));
         match &app.screen {
-            Some(Screen::Locked { password, .. }) => assert_eq!(password, "hunter2"),
-            _ => panic!("expected Locked screen"),
-        }
-    }
-
-    #[test]
-    fn unlock_completed_success_transitions_to_unlocked() {
-        let mut app = SekretsApp {
-            screen: Some(Screen::Locked {
-                path: PathBuf::from("/tmp/sekrets.enc"),
-                password: "hunter2".to_string(),
-                error: None,
-                unlocking: true,
-            }),
-        };
-        // Vault has no public constructor for tests outside sekrets-core; use a real
-        // Vault::create/unlock roundtrip under test-utils isolation instead of a mock.
-        sekrets_core::Vault::create("hunter2").expect("create should succeed");
-        let vault = sekrets_core::Vault::unlock("hunter2").expect("unlock should succeed");
-
-        let _ = app.update(Message::UnlockCompleted(Ok(vault)));
-        assert!(matches!(app.screen, Some(Screen::Unlocked { .. })));
-    }
-
-    #[test]
-    fn unlock_completed_failure_stays_locked_with_error() {
-        let mut app = SekretsApp {
-            screen: Some(Screen::Locked {
-                path: PathBuf::from("/tmp/sekrets.enc"),
-                password: "wrong".to_string(),
-                error: None,
-                unlocking: true,
-            }),
-        };
-        let _ = app.update(Message::UnlockCompleted(Err(
-            sekrets_core::VaultError::WrongPassword,
-        )));
-        match &app.screen {
             Some(Screen::Locked {
-                error, unlocking, ..
+                password, error, ..
             }) => {
-                assert!(matches!(
-                    error,
-                    Some(sekrets_core::VaultError::WrongPassword)
-                ));
-                assert!(!unlocking);
+                assert_eq!(password.as_str(), "hunter2");
+                assert!(error.is_none(), "typing must clear stale error");
             }
             _ => panic!("expected Locked screen"),
         }
     }
 
     #[test]
-    fn create_submitted_with_mismatched_confirm_shows_error_without_calling_vault() {
+    fn unlock_double_submit_guard_ignores_second_submit_while_unlocking() {
+        Vault::create(TEST_PASSWORD).expect("create should succeed");
+        let mut app = SekretsApp {
+            screen: Some(Screen::Locked {
+                path: Vault::locate().expect("vault should exist"),
+                password: Zeroizing::new(TEST_PASSWORD.to_string()),
+                show_password: false,
+                error: None,
+                notice: None,
+                unlocking: false,
+            }),
+            ..Default::default()
+        };
+
+        let task1 = app.update(Message::UnlockSubmitted);
+        assert!(matches!(
+            app.screen,
+            Some(Screen::Locked {
+                unlocking: true,
+                ..
+            })
+        ));
+        let task2 = app.update(Message::UnlockSubmitted);
+        assert!(
+            first_action(task2).is_none(),
+            "double submit must be ignored"
+        );
+
+        // Typing while unlocking is also ignored so in-flight password remains exact.
+        let _ = app.update(Message::PasswordChanged("tampered".to_string()));
+        match &app.screen {
+            Some(Screen::Locked { password, .. }) => assert_eq!(password.as_str(), TEST_PASSWORD),
+            _ => panic!("expected Locked"),
+        }
+
+        for msg in drive_task(task1) {
+            let _ = app.update(msg);
+        }
+        assert_on_browse(&app);
+    }
+
+    #[test]
+    fn unlock_submitted_drives_the_task_to_a_real_unlock_completed_ok() {
+        Vault::create(TEST_PASSWORD).expect("create should succeed");
+        let mut app = SekretsApp {
+            screen: Some(Screen::Locked {
+                path: Vault::locate().expect("vault should exist"),
+                password: Zeroizing::new(TEST_PASSWORD.to_string()),
+                show_password: false,
+                error: None,
+                notice: None,
+                unlocking: false,
+            }),
+            ..Default::default()
+        };
+
+        let messages = drive_task(app.update(Message::UnlockSubmitted));
+        assert_eq!(messages.len(), 1);
+        assert!(matches!(messages[0], Message::UnlockCompleted(Ok(_))));
+
+        for message in messages {
+            let _ = app.update(message);
+        }
+        assert_on_browse(&app);
+        match &app.screen {
+            Some(Screen::Unlocked {
+                session_password, ..
+            }) => {
+                assert_eq!(
+                    session_password.as_ref().map(|z| z.as_str()),
+                    Some(TEST_PASSWORD)
+                );
+            }
+            _ => panic!("expected Unlocked screen"),
+        }
+    }
+
+    #[test]
+    fn unlock_submitted_with_a_wrong_password_drives_to_a_real_error() {
+        Vault::create(TEST_PASSWORD).expect("create should succeed");
+        let mut app = SekretsApp {
+            screen: Some(Screen::Locked {
+                path: Vault::locate().expect("vault should exist"),
+                password: Zeroizing::new("definitely-not-it".to_string()),
+                show_password: false,
+                error: None,
+                notice: None,
+                unlocking: false,
+            }),
+            ..Default::default()
+        };
+
+        let messages = drive_task(app.update(Message::UnlockSubmitted));
+        assert_eq!(messages.len(), 1);
+        assert!(matches!(
+            messages[0],
+            Message::UnlockCompleted(Err(VaultError::WrongPassword))
+        ));
+        for m in messages {
+            let _ = app.update(m);
+        }
+        assert!(matches!(
+            app.screen,
+            Some(Screen::Locked {
+                unlocking: false,
+                error: Some(VaultError::WrongPassword),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn create_submitted_validation_and_double_submit_guard() {
         let mut app = SekretsApp {
             screen: Some(Screen::NoVaultFound {
                 path: PathBuf::from("/tmp/sekrets.enc"),
-                password: "hunter2".to_string(),
-                confirm: "different".to_string(),
+                password: Zeroizing::new(String::new()),
+                confirm: Zeroizing::new(String::new()),
+                show_password: false,
+                show_confirm: false,
                 error: None,
                 creating: false,
             }),
+            ..Default::default()
         };
         let _ = app.update(Message::CreateSubmitted);
-        match &app.screen {
+        assert!(matches!(
+            app.screen,
             Some(Screen::NoVaultFound {
-                error, creating, ..
-            }) => {
-                assert!(error.is_some());
-                assert!(!creating);
-            }
-            _ => panic!("expected NoVaultFound screen"),
+                error: Some(_),
+                creating: false,
+                ..
+            })
+        ));
+
+        let _ = app.update(Message::CreatePasswordChanged("hunter2".to_string()));
+        let _ = app.update(Message::CreateConfirmChanged("different".to_string()));
+        let _ = app.update(Message::CreateSubmitted);
+        assert!(matches!(
+            app.screen,
+            Some(Screen::NoVaultFound {
+                error: Some(_),
+                creating: false,
+                ..
+            })
+        ));
+
+        let _ = app.update(Message::CreateConfirmChanged("hunter2".to_string()));
+        let task1 = app.update(Message::CreateSubmitted);
+        assert!(matches!(
+            app.screen,
+            Some(Screen::NoVaultFound { creating: true, .. })
+        ));
+        let task2 = app.update(Message::CreateSubmitted);
+        assert!(first_action(task2).is_none());
+
+        let messages = drive_task(task1);
+        assert!(matches!(messages[0], Message::CreateCompleted(Ok(_))));
+        for m in messages {
+            let _ = app.update(m);
         }
+        assert_on_browse(&app);
     }
 
-    #[test]
-    fn create_completed_success_transitions_to_unlocked() {
-        let mut app = SekretsApp {
-            screen: Some(Screen::NoVaultFound {
-                path: PathBuf::from("/tmp/sekrets.enc"),
-                password: "hunter2".to_string(),
-                confirm: "hunter2".to_string(),
-                error: None,
-                creating: true,
-            }),
-        };
-        sekrets_core::Vault::create("hunter2").expect("create should succeed");
-        let vault = sekrets_core::Vault::unlock("hunter2").expect("unlock should succeed");
-        let _ = app.update(Message::CreateCompleted(Ok(vault)));
-        assert!(matches!(app.screen, Some(Screen::Unlocked { .. })));
-    }
+    // ---------------------------------------------------------------------------------
+    // Migration & v1 -> v2 Upgrade
+    // ---------------------------------------------------------------------------------
 
     #[test]
     fn unlock_completed_with_needs_migration_shows_migration_prompt() {
-        let mut app = SekretsApp {
-            screen: Some(Screen::Locked {
-                path: PathBuf::from("/tmp/sekrets.enc"),
-                password: "foo".to_string(),
-                error: None,
-                unlocking: true,
-            }),
-        };
         sekrets_core::encryption::encryptor::encrypt_text(
             "github - username: foo, password: bar",
-            "foo",
+            TEST_PASSWORD,
         )
         .expect("encrypt_text should succeed");
-        let vault = sekrets_core::Vault::unlock("foo").expect("unlock should succeed");
+        let vault = Vault::unlock(TEST_PASSWORD).expect("unlock should succeed");
         assert!(vault.needs_migration());
 
+        let mut app = SekretsApp {
+            screen: Some(Screen::Locked {
+                path: Vault::locate().unwrap(),
+                password: Zeroizing::new(TEST_PASSWORD.to_string()),
+                show_password: false,
+                error: None,
+                notice: None,
+                unlocking: true,
+            }),
+            ..Default::default()
+        };
         let _ = app.update(Message::UnlockCompleted(Ok(vault)));
         assert!(matches!(app.screen, Some(Screen::MigrationPrompt { .. })));
     }
 
     #[test]
     fn migrate_declined_goes_to_unlocked_without_migrating() {
-        let vault = sekrets_core::Vault::create("hunter2").expect("create should succeed");
+        sekrets_core::encryption::encryptor::encrypt_text(
+            "github - username: foo, password: bar",
+            TEST_PASSWORD,
+        )
+        .expect("encrypt_text should succeed");
+        let vault = Vault::unlock(TEST_PASSWORD).expect("unlock should succeed");
         let mut app = SekretsApp {
             screen: Some(Screen::MigrationPrompt {
                 vault,
+                vault_path: Vault::locate().unwrap(),
+                session_password: Some(Zeroizing::new(TEST_PASSWORD.to_string())),
                 last_activity: Instant::now(),
             }),
+            ..Default::default()
         };
 
         let _ = app.update(Message::MigrateDeclined);
         match &app.screen {
-            Some(Screen::Unlocked { vault, .. }) => assert!(!vault.needs_migration()),
+            Some(Screen::Unlocked {
+                vault,
+                upgrade_banner_dismissed,
+                ..
+            }) => {
+                assert!(vault.needs_migration());
+                assert!(!upgrade_banner_dismissed);
+            }
             _ => panic!("expected Unlocked screen"),
         }
     }
 
     #[test]
-    fn search_changed_updates_query_in_list_view() {
-        let vault = sekrets_core::Vault::create("hunter2").expect("create should succeed");
+    fn migrate_accepted_drives_task_and_handles_auto_lock_while_in_flight() {
+        sekrets_core::encryption::encryptor::encrypt_text(
+            "github - username: foo, password: bar",
+            TEST_PASSWORD,
+        )
+        .expect("encrypt_text should succeed");
+        let vault = Vault::unlock(TEST_PASSWORD).expect("unlock should succeed");
+
         let mut app = SekretsApp {
-            screen: Some(Screen::Unlocked {
+            screen: Some(Screen::MigrationPrompt {
                 vault,
-                view: UnlockedView::List {
-                    query: String::new(),
-                },
+                vault_path: Vault::locate().unwrap(),
+                session_password: Some(Zeroizing::new(TEST_PASSWORD.to_string())),
                 last_activity: Instant::now(),
-                clipboard_copied_at: None,
             }),
+            ..Default::default()
         };
-        let _ = app.update(Message::SearchChanged("git".to_string()));
+
+        let messages = drive_task(app.update(Message::MigrateAccepted));
+        assert!(matches!(app.screen, Some(Screen::Migrating { .. })));
+        assert_eq!(messages.len(), 1);
+        assert!(matches!(messages[0], Message::MigrateCompleted(_, Ok(()))));
+
+        for m in messages {
+            let _ = app.update(m);
+        }
         match &app.screen {
-            Some(Screen::Unlocked {
-                view: UnlockedView::List { query },
-                ..
-            }) => {
-                assert_eq!(query, "git")
-            }
-            _ => panic!("expected List view"),
+            Some(Screen::Unlocked { vault, .. }) => assert!(!vault.needs_migration()),
+            _ => panic!("expected Unlocked screen after migration"),
         }
     }
 
     #[test]
-    fn migrate_completed_reaches_unlocked_even_on_migrate_error() {
-        let vault = sekrets_core::Vault::create("hunter2").expect("create should succeed");
+    fn tick_locks_during_migration_and_completion_does_not_reopen_vault() {
+        let vault = test_vault();
+        let path = Vault::locate().unwrap();
         let mut app = SekretsApp {
             screen: Some(Screen::Migrating {
-                last_activity: Instant::now(),
+                vault_path: path.clone(),
+                session_password: Some(Zeroizing::new(TEST_PASSWORD.to_string())),
+                last_activity: Instant::now() - Duration::from_secs(301),
             }),
-        };
-        let _ = app.update(Message::MigrateCompleted(
-            vault,
-            Err(sekrets_core::VaultError::Corrupt(
-                "simulated failure".to_string(),
-            )),
-        ));
-        assert!(matches!(app.screen, Some(Screen::Unlocked { .. })));
-    }
-
-    #[test]
-    fn migrate_accepted_moves_to_a_tickable_migrating_screen() {
-        // Regression test: this used to `screen.take()` and leave `screen: None`, which
-        // the subscription never ticks — an un-lockable window holding a decrypted vault
-        // in the pending future.
-        let vault = sekrets_core::Vault::create("hunter2").expect("create should succeed");
-        let mut app = SekretsApp {
-            screen: Some(Screen::MigrationPrompt {
-                vault,
-                last_activity: Instant::now(),
-            }),
-        };
-        let _ = app.update(Message::MigrateAccepted);
-        assert!(matches!(app.screen, Some(Screen::Migrating { .. })));
-    }
-
-    #[test]
-    fn tick_locks_migration_prompt_after_idle_timeout() {
-        let vault = sekrets_core::Vault::create(TEST_PASSWORD).expect("create should succeed");
-        let mut app = SekretsApp {
-            screen: Some(Screen::MigrationPrompt {
-                vault,
-                last_activity: Instant::now() - std::time::Duration::from_secs(301),
-            }),
-        };
-        let _ = app.update(Message::Tick);
-        assert!(matches!(app.screen, Some(Screen::Locked { .. })));
-    }
-
-    #[test]
-    fn tick_does_not_lock_a_recently_active_migration_prompt() {
-        let vault = sekrets_core::Vault::create(TEST_PASSWORD).expect("create should succeed");
-        let mut app = SekretsApp {
-            screen: Some(Screen::MigrationPrompt {
-                vault,
-                last_activity: Instant::now(),
-            }),
-        };
-        let _ = app.update(Message::Tick);
-        assert!(matches!(app.screen, Some(Screen::MigrationPrompt { .. })));
-    }
-
-    #[test]
-    fn tick_locks_during_migration_and_the_completion_does_not_reopen_the_vault() {
-        let vault = sekrets_core::Vault::create(TEST_PASSWORD).expect("create should succeed");
-        let mut app = SekretsApp {
-            screen: Some(Screen::Migrating {
-                last_activity: Instant::now() - std::time::Duration::from_secs(301),
-            }),
+            ..Default::default()
         };
         let _ = app.update(Message::Tick);
         assert!(matches!(app.screen, Some(Screen::Locked { .. })));
 
-        // The in-flight migration finishes after the auto-lock: the returned vault must be
-        // dropped, not used to silently re-enter the unlocked app.
         let _ = app.update(Message::MigrateCompleted(vault, Ok(())));
         assert!(matches!(app.screen, Some(Screen::Locked { .. })));
     }
 
     #[test]
-    fn reveal_toggled_flips_revealed_flag() {
-        let vault = sekrets_core::Vault::create("hunter2").expect("create should succeed");
-        let mut app = SekretsApp {
-            screen: Some(Screen::Unlocked {
-                vault,
-                view: UnlockedView::Detail {
-                    key: ("github".to_string(), "alice".to_string()),
-                    revealed: false,
-                },
-                last_activity: Instant::now(),
-                clipboard_copied_at: None,
-            }),
-        };
-        let _ = app.update(Message::RevealToggled);
-        match &app.screen {
-            Some(Screen::Unlocked {
-                view: UnlockedView::Detail { revealed, .. },
-                ..
-            }) => {
-                assert!(revealed)
-            }
-            _ => panic!("expected Detail view"),
-        }
-    }
+    fn v1_vault_one_click_upgrade_to_v2_creates_backup_and_upgrades_format() {
+        let path = get_encrypted_file_path(ENCRYPTED_FILENAME);
+        sekrets_core::encryption::encryptor::encrypt_v1_for_test(
+            "github - username: alice, password: secret",
+            TEST_PASSWORD,
+            &path,
+        )
+        .expect("v1 fixture should write");
 
-    #[test]
-    fn should_clear_clipboard_true_after_delay_elapsed() {
-        let copied_at = Instant::now() - std::time::Duration::from_secs(31);
-        assert!(should_clear_clipboard(
-            copied_at,
-            Instant::now(),
-            std::time::Duration::from_secs(30)
+        let vault = Vault::unlock(TEST_PASSWORD).expect("unlock v1 should succeed");
+        assert_eq!(vault.format(), VaultFormat::V1LegacyAesGcm);
+        assert!(vault.needs_crypto_upgrade());
+
+        let mut app = SekretsApp {
+            screen: Some(unlocked_browse(
+                vault,
+                path,
+                Some(Zeroizing::new(TEST_PASSWORD.to_string())),
+                false,
+                None,
+            )),
+            ..Default::default()
+        };
+
+        let messages = drive_task(app.update(Message::UpgradeToV2Requested));
+        assert!(matches!(
+            app.screen,
+            Some(Screen::Working {
+                op: WorkingKind::UpgradingToV2,
+                ..
+            })
         ));
-    }
-
-    #[test]
-    fn should_clear_clipboard_false_before_delay_elapsed() {
-        let copied_at = Instant::now();
-        assert!(!should_clear_clipboard(
-            copied_at,
-            Instant::now(),
-            std::time::Duration::from_secs(30)
+        assert!(matches!(
+            messages[0],
+            Message::UpgradeToV2Completed(_, Ok(Some(_)))
         ));
-    }
 
-    #[test]
-    fn edit_submitted_add_success_returns_to_list() {
-        let vault = sekrets_core::Vault::create(TEST_PASSWORD).expect("create should succeed");
-        let mut app = SekretsApp {
-            screen: Some(Screen::Unlocked {
-                vault,
-                view: UnlockedView::Edit {
-                    key: None,
-                    account: "github".to_string(),
-                    username: "alice".to_string(),
-                    password: "hunter2".to_string(),
-                    error: None,
-                },
-                last_activity: Instant::now(),
-                clipboard_copied_at: None,
-            }),
-        };
-        let _ = app.update(Message::EditSubmitted);
+        for m in messages {
+            let _ = app.update(m);
+        }
         match &app.screen {
-            Some(Screen::Unlocked {
-                view: UnlockedView::List { .. },
-                vault,
-                ..
-            }) => {
-                assert_eq!(vault.search("github").len(), 1);
+            Some(Screen::Unlocked { vault, .. }) => {
+                assert_eq!(vault.format(), VaultFormat::V2QuantumHardened);
+                assert!(!vault.needs_crypto_upgrade());
+                assert!(!vault.needs_migration());
+                assert_eq!(vault.list_versions().unwrap().len(), 1);
             }
-            _ => panic!("expected List view after successful add"),
+            _ => panic!("expected Unlocked screen after v2 upgrade"),
         }
     }
 
     #[test]
-    fn edit_submitted_duplicate_add_shows_inline_error_and_keeps_input() {
-        let mut vault = sekrets_core::Vault::create(TEST_PASSWORD).expect("create should succeed");
-        vault
-            .add("github", "alice", "existing")
-            .expect("add should succeed");
-
-        let mut app = SekretsApp {
-            screen: Some(Screen::Unlocked {
-                vault,
-                view: UnlockedView::Edit {
-                    key: None,
-                    account: "github".to_string(),
-                    username: "alice".to_string(),
-                    password: "hunter2".to_string(),
-                    error: None,
-                },
-                last_activity: Instant::now(),
-                clipboard_copied_at: None,
-            }),
-        };
-        let _ = app.update(Message::EditSubmitted);
+    fn dismiss_upgrade_banner_hides_banner_for_session() {
+        let mut app = unlocked_with(browse_view(String::new(), HealthFilter::All, None));
+        let _ = app.update(Message::DismissUpgradeBanner);
         match &app.screen {
             Some(Screen::Unlocked {
-                view: UnlockedView::Edit { error, account, .. },
+                upgrade_banner_dismissed,
                 ..
-            }) => {
-                assert!(error.is_some());
-                assert_eq!(account, "github"); // input preserved, not discarded
-            }
-            _ => panic!("expected to stay on Edit view with an error"),
+            }) => assert!(*upgrade_banner_dismissed),
+            _ => panic!("expected Unlocked"),
         }
     }
 
-    #[test]
-    fn edit_submitted_same_key_updates_password_and_returns_to_list() {
-        let mut vault = sekrets_core::Vault::create(TEST_PASSWORD).expect("create should succeed");
-        vault
-            .add("github", "alice", "oldpass")
-            .expect("add should succeed");
-
-        let mut app = SekretsApp {
-            screen: Some(Screen::Unlocked {
-                vault,
-                view: UnlockedView::Edit {
-                    key: Some(("github".to_string(), "alice".to_string())),
-                    account: "github".to_string(),
-                    username: "alice".to_string(),
-                    password: "newpass".to_string(),
-                    error: None,
-                },
-                last_activity: Instant::now(),
-                clipboard_copied_at: None,
-            }),
-        };
-        let _ = app.update(Message::EditSubmitted);
-        match &app.screen {
-            Some(Screen::Unlocked {
-                view: UnlockedView::List { .. },
-                vault,
-                ..
-            }) => {
-                let creds = vault.search("github");
-                assert_eq!(creds.len(), 1);
-                assert_eq!(creds[0].password, "newpass");
-            }
-            _ => panic!("expected List view after successful update"),
-        }
-    }
+    // ---------------------------------------------------------------------------------
+    // Workspace: Exact lookup, Health filters, History Reveal/Copy, Shortcuts, Theme
+    // ---------------------------------------------------------------------------------
 
     #[test]
-    fn edit_submitted_rename_success_moves_credential_to_new_key() {
-        let mut vault = sekrets_core::Vault::create(TEST_PASSWORD).expect("create should succeed");
-        vault
-            .add("github", "alice", "secret")
-            .expect("add should succeed");
+    fn exact_credential_lookup_with_prefix_collisions() {
+        let mut vault = Vault::create(TEST_PASSWORD).expect("create should succeed");
+        vault.add("github-enterprise", "alice", "ent-pw").unwrap();
+        vault.add("github", "alice", "personal-pw").unwrap();
+        vault.add("github", "bob", "bob-pw").unwrap();
 
-        let mut app = SekretsApp {
-            screen: Some(Screen::Unlocked {
-                vault,
-                view: UnlockedView::Edit {
-                    key: Some(("github".to_string(), "alice".to_string())),
-                    account: "gitlab".to_string(),
-                    username: "alice2".to_string(),
-                    password: "secret".to_string(),
-                    error: None,
-                },
-                last_activity: Instant::now(),
-                clipboard_copied_at: None,
-            }),
-        };
-        let _ = app.update(Message::EditSubmitted);
-        match &app.screen {
-            Some(Screen::Unlocked {
-                view: UnlockedView::List { .. },
-                vault,
-                ..
-            }) => {
-                assert!(vault.search("github").iter().all(|c| c.username != "alice"));
-                let new_creds = vault.search("gitlab");
-                assert_eq!(new_creds.len(), 1);
-                assert_eq!(new_creds[0].username, "alice2");
-            }
-            _ => panic!("expected List view after successful rename"),
-        }
-    }
+        let mut app = unlocked_app_with_vault(vault);
+        let _ = app.update(Message::CredentialSelected(
+            "github".to_string(),
+            "alice".to_string(),
+        ));
+        let _ = app.view();
 
-    #[test]
-    fn edit_submitted_rename_collision_preserves_original_credential() {
-        let mut vault = sekrets_core::Vault::create(TEST_PASSWORD).expect("create should succeed");
-        vault
-            .add("github", "alice", "secret")
-            .expect("add should succeed");
-        vault
-            .add("gitlab", "bob", "other-secret")
-            .expect("add should succeed");
-
-        let mut app = SekretsApp {
-            screen: Some(Screen::Unlocked {
-                vault,
-                // Renaming github/alice onto gitlab/bob, which already exists: the add
-                // should fail with AccountAlreadyExists, and the original github/alice
-                // credential must remain untouched (regression test for the
-                // delete-then-add data-loss bug: add-then-delete ordering means the
-                // failed `add` never reaches the `delete` step).
-                view: UnlockedView::Edit {
-                    key: Some(("github".to_string(), "alice".to_string())),
-                    account: "gitlab".to_string(),
-                    username: "bob".to_string(),
-                    password: "hijacked".to_string(),
-                    error: None,
-                },
-                last_activity: Instant::now(),
-                clipboard_copied_at: None,
-            }),
-        };
-        let _ = app.update(Message::EditSubmitted);
-        match &app.screen {
-            Some(Screen::Unlocked {
-                view: UnlockedView::Edit { error, .. },
-                vault,
-                ..
-            }) => {
-                assert!(error.is_some());
-                let original = vault
-                    .search("github")
-                    .into_iter()
-                    .find(|c| c.username == "alice")
-                    .expect("original github/alice credential must still exist");
-                assert_eq!(original.password, "secret");
-                let untouched = vault
-                    .search("gitlab")
-                    .into_iter()
-                    .find(|c| c.username == "bob")
-                    .expect("original gitlab/bob credential must still exist");
-                assert_eq!(untouched.password, "other-secret");
-            }
-            _ => panic!("expected to stay on Edit view with an error"),
-        }
-    }
-
-    #[test]
-    fn navigate_to_edit_prefills_existing_password_and_key() {
-        let mut vault = sekrets_core::Vault::create(TEST_PASSWORD).expect("create should succeed");
-        vault
-            .add("github", "alice", "secret123")
-            .expect("add should succeed");
-
-        let mut app = SekretsApp {
-            screen: Some(Screen::Unlocked {
-                vault,
-                view: UnlockedView::List {
-                    query: String::new(),
-                },
-                last_activity: Instant::now(),
-                clipboard_copied_at: None,
-            }),
-        };
         let _ = app.update(Message::NavigateToEdit(
             "github".to_string(),
             "alice".to_string(),
@@ -1887,760 +3125,937 @@ mod tests {
                         account,
                         username,
                         password,
-                        error,
+                        ..
                     },
                 ..
             }) => {
                 assert_eq!(key, &Some(("github".to_string(), "alice".to_string())));
                 assert_eq!(account, "github");
                 assert_eq!(username, "alice");
-                assert_eq!(password, "secret123");
-                assert!(error.is_none());
+                assert_eq!(password.as_str(), "personal-pw");
             }
-            _ => panic!("expected Edit view prefilled with existing credential"),
+            _ => panic!("expected Edit view with exact credential"),
         }
     }
 
     #[test]
-    fn delete_confirmed_removes_credential_and_returns_to_list() {
-        let mut vault = sekrets_core::Vault::create(TEST_PASSWORD).expect("create should succeed");
-        vault
-            .add("github", "alice", "hunter2")
-            .expect("add should succeed");
+    fn health_filter_chips_filter_weak_reused_and_stale_credentials() {
+        let dir = TempTestDir::new("health");
+        let stale_ts = "2020-01-01T00:00:00Z";
+        let stale_line = format!(
+            r#"{{"account":"old-bank","username":"me","password":"VeryStrongUnique!999#XyZ","ts":"{stale_ts}","history":[]}}"#
+        );
+        let import_path = dir.path().join("seed.enc");
+        sekrets_core::encryption::encryptor::encrypt_text_to_path(
+            &stale_line,
+            TEST_PASSWORD,
+            &import_path,
+        )
+        .unwrap();
 
-        let mut app = SekretsApp {
-            screen: Some(Screen::Unlocked {
-                vault,
-                view: UnlockedView::DeleteConfirm {
-                    key: ("github".to_string(), "alice".to_string()),
-                    error: None,
-                },
-                last_activity: Instant::now(),
-                clipboard_copied_at: None,
-            }),
-        };
-        let _ = app.update(Message::DeleteConfirmed);
+        let (mut vault, _) = Vault::import_as_new_vault(&import_path, TEST_PASSWORD).unwrap();
+        vault.add("weak-site", "u1", "123456").unwrap();
+        vault.add("dup-a", "u2", "SameP@ssw0rd!Strong99").unwrap();
+        vault.add("dup-b", "u3", "SameP@ssw0rd!Strong99").unwrap();
+
+        let health = vault.health_summary();
+        assert_eq!(health.total, 4);
+        assert_eq!(health.weak_count, 1);
+        assert_eq!(health.reused_keys.len(), 2);
+        assert_eq!(health.stale_keys.len(), 1);
+
+        let weak_list =
+            views::workspace::filter_credentials(&vault, "", HealthFilter::Weak, &health);
+        assert_eq!(weak_list.len(), 1);
+        assert_eq!(weak_list[0].account, "weak-site");
+
+        let reused_list =
+            views::workspace::filter_credentials(&vault, "", HealthFilter::Reused, &health);
+        assert_eq!(reused_list.len(), 2);
+
+        let stale_list =
+            views::workspace::filter_credentials(&vault, "", HealthFilter::Stale, &health);
+        assert_eq!(stale_list.len(), 1);
+        assert_eq!(stale_list[0].account, "old-bank");
+
+        let mut app = unlocked_app_with_vault(vault);
+        let _ = app.update(Message::HealthFilterChanged(HealthFilter::Weak));
+        let _ = app.view();
         match &app.screen {
             Some(Screen::Unlocked {
-                view: UnlockedView::List { .. },
-                vault,
+                view: UnlockedView::Browse { filter, .. },
                 ..
-            }) => {
-                assert_eq!(vault.search("github").len(), 0);
-            }
-            _ => panic!("expected List view after delete"),
+            }) => assert_eq!(*filter, HealthFilter::Weak),
+            _ => panic!("expected Browse view"),
         }
-    }
 
-    #[test]
-    fn delete_confirmed_missing_credential_shows_inline_error_and_stays_on_delete_confirm() {
-        // No credential added: the key in DeleteConfirm doesn't exist in the vault,
-        // so `Vault::delete` returns `AccountWithUsernameNotFound`. This simulates a
-        // race (e.g. deleted elsewhere) without needing to fabricate one.
-        let vault = sekrets_core::Vault::create(TEST_PASSWORD).expect("create should succeed");
-
-        let mut app = SekretsApp {
-            screen: Some(Screen::Unlocked {
-                vault,
-                view: UnlockedView::DeleteConfirm {
-                    key: ("github".to_string(), "alice".to_string()),
-                    error: None,
-                },
-                last_activity: Instant::now(),
-                clipboard_copied_at: None,
-            }),
-        };
-        let _ = app.update(Message::DeleteConfirmed);
+        let _ = app.update(Message::SearchChanged("weak".to_string()));
+        let _ = app.update(Message::ResetFilters);
         match &app.screen {
             Some(Screen::Unlocked {
-                view: UnlockedView::DeleteConfirm { error, .. },
+                view: UnlockedView::Browse { query, filter, .. },
                 ..
             }) => {
-                assert!(error.is_some());
+                assert!(query.is_empty());
+                assert_eq!(*filter, HealthFilter::All);
             }
-            _ => panic!("expected to stay on DeleteConfirm view with an error"),
+            _ => panic!("expected Browse view"),
         }
     }
 
     #[test]
-    fn detail_view_renders_without_panicking_when_history_present() {
-        let mut vault = sekrets_core::Vault::create(TEST_PASSWORD).expect("create should succeed");
-        vault
-            .add("github", "alice", "v1")
-            .expect("add should succeed");
-        vault
-            .update("github", "alice", "v2")
-            .expect("update should succeed");
+    fn per_entry_history_reveal_and_copy_with_clipboard_timer() {
+        let mut vault = Vault::create(TEST_PASSWORD).unwrap();
+        vault.add("github", "alice", "pass-v1").unwrap();
+        vault.update("github", "alice", "pass-v2").unwrap();
+        vault.update("github", "alice", "pass-v3").unwrap();
 
-        let app = SekretsApp {
-            screen: Some(Screen::Unlocked {
-                vault,
-                view: UnlockedView::Detail {
-                    key: ("github".to_string(), "alice".to_string()),
-                    revealed: true,
-                },
-                last_activity: Instant::now(),
-                clipboard_copied_at: None,
-            }),
-        };
-        let _ = app.view(); // must not panic
-    }
+        let mut app = unlocked_app_with_vault(vault);
+        let _ = app.update(Message::CredentialSelected(
+            "github".to_string(),
+            "alice".to_string(),
+        ));
 
-    #[test]
-    fn change_mp_submitted_mismatched_confirm_shows_error() {
-        let vault = sekrets_core::Vault::create(TEST_PASSWORD).expect("create should succeed");
-        let mut app = SekretsApp {
-            screen: Some(Screen::Unlocked {
-                vault,
-                view: UnlockedView::ChangeMasterPassword {
-                    new: "new-pass".to_string(),
-                    confirm: "different".to_string(),
-                    error: None,
-                },
-                last_activity: Instant::now(),
-                clipboard_copied_at: None,
-            }),
-        };
-        let _ = app.update(Message::ChangeMpSubmitted);
+        // Toggle history entry 1 only; entry 0 remains hidden
+        let _ = app.update(Message::HistoryRevealToggled(1));
         match &app.screen {
             Some(Screen::Unlocked {
-                view: UnlockedView::ChangeMasterPassword { error, .. },
+                view:
+                    UnlockedView::Browse {
+                        revealed,
+                        history_revealed,
+                        ..
+                    },
                 ..
             }) => {
-                assert!(error.is_some())
+                assert!(!*revealed);
+                assert!(history_revealed.contains(&1));
+                assert!(!history_revealed.contains(&0));
             }
-            _ => panic!("expected to stay on ChangeMasterPassword view"),
+            _ => panic!("expected Browse view"),
+        }
+
+        // Toggle entry 1 back to hidden
+        let _ = app.update(Message::HistoryRevealToggled(1));
+        match &app.screen {
+            Some(Screen::Unlocked {
+                view:
+                    UnlockedView::Browse {
+                        history_revealed, ..
+                    },
+                ..
+            }) => assert!(history_revealed.is_empty()),
+            _ => panic!("expected Browse view"),
+        }
+
+        // Copy historical password wires into 25s clipboard auto-clear
+        let action =
+            first_action(app.update(Message::CopyHistoryPassword(0, "pass-v2".to_string())))
+                .expect("clipboard write action expected");
+        assert!(matches!(
+            action,
+            Action::Clipboard(iced_runtime::clipboard::Action::Write { .. })
+        ));
+        assert_eq!(
+            app.clipboard_copied_at.as_ref().map(|(_, s)| s.as_str()),
+            Some("pass-v2")
+        );
+        match &app.screen {
+            Some(Screen::Unlocked {
+                view:
+                    UnlockedView::Browse {
+                        copied_feedback: Some((CopyFeedbackTarget::History(0), _)),
+                        ..
+                    },
+                ..
+            }) => {}
+            _ => panic!("expected History(0) copy feedback"),
         }
     }
 
     #[test]
-    fn change_mp_submitted_matching_confirm_changes_password_and_returns_to_list() {
-        let vault = sekrets_core::Vault::create(TEST_PASSWORD).expect("create should succeed");
-        let mut app = SekretsApp {
-            screen: Some(Screen::Unlocked {
-                vault,
-                view: UnlockedView::ChangeMasterPassword {
-                    new: "new-master-password".to_string(),
-                    confirm: "new-master-password".to_string(),
-                    error: None,
-                },
-                last_activity: Instant::now(),
-                clipboard_copied_at: None,
-            }),
-        };
-        let _ = app.update(Message::ChangeMpSubmitted);
+    fn copy_username_clears_secret_countdown_and_writes_clipboard() {
+        let mut app = unlocked_with(browse_view(
+            String::new(),
+            HealthFilter::All,
+            Some(("github".to_string(), "alice".to_string())),
+        ));
+        let _ = app.update(Message::CopyPassword("secret-pw".to_string()));
+        assert!(app.clipboard_copied_at.is_some());
+
+        let action = first_action(app.update(Message::CopyUsername("alice".to_string())))
+            .expect("clipboard write expected");
+        assert!(matches!(
+            action,
+            Action::Clipboard(iced_runtime::clipboard::Action::Write { .. })
+        ));
+        assert!(
+            app.clipboard_copied_at.is_none(),
+            "copying non-secret username must clear password auto-clear countdown"
+        );
+    }
+
+    #[test]
+    fn theme_toggle_switches_between_dark_and_light_and_renders() {
+        let mut app = unlocked_with(browse_view(String::new(), HealthFilter::All, None));
+        assert_eq!(app.theme_mode, ThemeMode::Dark);
+        let _ = app.view();
+
+        let _ = app.update(Message::ToggleTheme);
+        assert_eq!(app.theme_mode, ThemeMode::Light);
+        let _ = app.view();
+
+        let _ = app.update(Message::ToggleTheme);
+        assert_eq!(app.theme_mode, ThemeMode::Dark);
+    }
+
+    #[test]
+    fn keyboard_shortcuts_and_arrow_navigation() {
+        let cmd = Modifiers::COMMAND;
+        assert!(matches!(
+            handle_key_press(Key::Character("f".into()), cmd, false),
+            Some(Message::ShortcutFocusSearch)
+        ));
+        assert!(matches!(
+            handle_key_press(Key::Character("n".into()), cmd, false),
+            Some(Message::ShortcutNewCredential)
+        ));
+        assert!(matches!(
+            handle_key_press(Key::Character("l".into()), cmd, false),
+            Some(Message::LockNow)
+        ));
+        assert!(matches!(
+            handle_key_press(Key::Named(Named::Escape), Modifiers::empty(), false),
+            Some(Message::EscapePressed)
+        ));
+        assert!(matches!(
+            handle_key_press(Key::Named(Named::Tab), Modifiers::SHIFT, true),
+            Some(Message::FocusCycle { reverse: true })
+        ));
+
+        let mut vault = Vault::create(TEST_PASSWORD).unwrap();
+        vault.add("alpha", "u1", "pw1").unwrap();
+        vault.add("beta", "u2", "pw2").unwrap();
+        let mut app = unlocked_app_with_vault(vault);
+
+        let _ = app.update(Message::SelectAdjacentCredential(1));
+        match &app.screen {
+            Some(Screen::Unlocked {
+                view: UnlockedView::Browse { selected, .. },
+                ..
+            }) => assert_eq!(selected, &Some(("alpha".to_string(), "u1".to_string()))),
+            _ => panic!("expected Browse"),
+        }
+        let _ = app.update(Message::SelectAdjacentCredential(1));
+        match &app.screen {
+            Some(Screen::Unlocked {
+                view: UnlockedView::Browse { selected, .. },
+                ..
+            }) => assert_eq!(selected, &Some(("beta".to_string(), "u2".to_string()))),
+            _ => panic!("expected Browse"),
+        }
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Async Edit, Rename (preserving history), Delete, ChangeMP, SwitchVersion
+    // ---------------------------------------------------------------------------------
+
+    #[test]
+    fn edit_submitted_add_drives_task_and_selects_saved_credential() {
+        let mut app = unlocked_with(UnlockedView::Edit {
+            key: None,
+            account: "github".to_string(),
+            username: "alice".to_string(),
+            password: Zeroizing::new("hunter2".to_string()),
+            show_password: false,
+            generator: GeneratorOptions::default(),
+            return_query: "git".to_string(),
+            return_filter: HealthFilter::All,
+            return_selected: None,
+            error: None,
+        });
+
+        let messages = drive_task(app.update(Message::EditSubmitted));
         assert!(matches!(
             app.screen,
-            Some(Screen::Unlocked {
-                view: UnlockedView::List { .. },
+            Some(Screen::Working {
+                op: WorkingKind::SavingCredential,
                 ..
             })
         ));
+        for m in messages {
+            let _ = app.update(m);
+        }
 
-        let reunlocked = sekrets_core::Vault::unlock("new-master-password");
-        assert!(reunlocked.is_ok());
+        match &app.screen {
+            Some(Screen::Unlocked {
+                vault,
+                view:
+                    UnlockedView::Browse {
+                        query, selected, ..
+                    },
+                ..
+            }) => {
+                assert_eq!(query, "git");
+                assert_eq!(selected, &Some(("github".to_string(), "alice".to_string())));
+                assert_eq!(vault.get("github", "alice").unwrap().password, "hunter2");
+            }
+            _ => panic!("expected Browse view after add"),
+        }
     }
 
     #[test]
-    fn generate_password_fills_password_field() {
-        let vault = sekrets_core::Vault::create(TEST_PASSWORD).expect("create should succeed");
-        let mut app = SekretsApp {
-            screen: Some(Screen::Unlocked {
-                vault,
-                view: UnlockedView::Edit {
-                    key: None,
-                    account: "github".to_string(),
-                    username: "alice".to_string(),
-                    password: String::new(),
-                    error: None,
-                },
-                last_activity: Instant::now(),
-                clipboard_copied_at: None,
-            }),
-        };
-        let _ = app.update(Message::GeneratePassword);
+    fn edit_submitted_rename_preserves_history_and_moves_to_new_key() {
+        let mut vault = Vault::create(TEST_PASSWORD).unwrap();
+        vault.add("github", "alice", "v1-pass").unwrap();
+        vault.update("github", "alice", "v2-pass").unwrap();
+
+        let mut app = unlocked_app_with_vault(vault);
+        let _ = app.update(Message::NavigateToEdit(
+            "github".to_string(),
+            "alice".to_string(),
+        ));
+        let _ = app.update(Message::EditAccountChanged("gitlab".to_string()));
+        let _ = app.update(Message::EditUsernameChanged("alice2".to_string()));
+        let _ = app.update(Message::EditPasswordChanged("v3-pass".to_string()));
+
+        let messages = drive_task(app.update(Message::EditSubmitted));
+        for m in messages {
+            let _ = app.update(m);
+        }
+
         match &app.screen {
             Some(Screen::Unlocked {
-                view: UnlockedView::Edit { password, .. },
+                vault,
+                view: UnlockedView::Browse { selected, .. },
                 ..
             }) => {
-                assert_eq!(password.len(), 16);
+                assert!(vault.get("github", "alice").is_none());
+                let cred = vault.get("gitlab", "alice2").expect("renamed cred exists");
+                assert_eq!(cred.password, "v3-pass");
+                assert_eq!(cred.history.len(), 2, "history must be preserved on rename");
+                assert_eq!(cred.history[0].password, "v2-pass");
+                assert_eq!(cred.history[1].password, "v1-pass");
+                assert_eq!(
+                    selected,
+                    &Some(("gitlab".to_string(), "alice2".to_string()))
+                );
+            }
+            _ => panic!("expected Browse view"),
+        }
+    }
+
+    #[test]
+    fn edit_submitted_duplicate_add_and_rename_collision_preserve_data() {
+        let mut vault = Vault::create(TEST_PASSWORD).unwrap();
+        vault.add("github", "alice", "secret").unwrap();
+        vault.add("gitlab", "bob", "other-secret").unwrap();
+
+        let mut app = unlocked_app_with_vault(vault);
+        let _ = app.update(Message::NavigateToEdit(
+            "github".to_string(),
+            "alice".to_string(),
+        ));
+        let _ = app.update(Message::EditAccountChanged("gitlab".to_string()));
+        let _ = app.update(Message::EditUsernameChanged("bob".to_string()));
+        let _ = app.update(Message::EditPasswordChanged("hijacked".to_string()));
+
+        let messages = drive_task(app.update(Message::EditSubmitted));
+        for m in messages {
+            let _ = app.update(m);
+        }
+
+        match &app.screen {
+            Some(Screen::Unlocked {
+                vault,
+                view: UnlockedView::Edit { error, .. },
+                ..
+            }) => {
+                assert!(error.is_some());
+                assert_eq!(vault.get("github", "alice").unwrap().password, "secret");
+                assert_eq!(vault.get("gitlab", "bob").unwrap().password, "other-secret");
+            }
+            _ => panic!("expected Edit view with collision error"),
+        }
+    }
+
+    #[test]
+    fn generate_password_respects_generator_options_and_reveals_password() {
+        let mut app = unlocked_with(UnlockedView::Edit {
+            key: None,
+            account: "github".to_string(),
+            username: "alice".to_string(),
+            password: Zeroizing::new(String::new()),
+            show_password: false,
+            generator: GeneratorOptions::default(),
+            return_query: String::new(),
+            return_filter: HealthFilter::All,
+            return_selected: None,
+            error: None,
+        });
+        let _ = app.update(Message::GeneratorLengthChanged(28));
+        let _ = app.update(Message::GeneratorSymbolsToggled(false));
+        let _ = app.update(Message::GeneratePassword);
+
+        match &app.screen {
+            Some(Screen::Unlocked {
+                view:
+                    UnlockedView::Edit {
+                        password,
+                        show_password,
+                        ..
+                    },
+                ..
+            }) => {
+                assert_eq!(password.len(), 28);
+                assert!(*show_password, "generated password must be auto-revealed");
+                assert!(password.chars().all(|c| c.is_ascii_alphanumeric()));
             }
             _ => panic!("expected Edit view"),
         }
     }
 
     #[test]
-    fn navigate_to_versions_loads_version_list() {
-        let vault = sekrets_core::Vault::create(TEST_PASSWORD).expect("create should succeed");
-        let mut app = SekretsApp {
-            screen: Some(Screen::Unlocked {
-                vault,
-                view: UnlockedView::List {
-                    query: String::new(),
-                },
-                last_activity: Instant::now(),
-                clipboard_copied_at: None,
-            }),
-        };
-        let _ = app.update(Message::NavigateToVersions);
-        assert!(matches!(
-            app.screen,
-            Some(Screen::Unlocked {
-                view: UnlockedView::Versions { .. },
-                ..
-            })
-        ));
-    }
+    fn delete_confirmed_drives_task_removes_credential_and_preserves_query() {
+        let mut vault = Vault::create(TEST_PASSWORD).unwrap();
+        vault.add("github", "alice", "hunter2").unwrap();
 
-    #[test]
-    fn switch_version_completed_success_returns_to_list() {
-        let vault = sekrets_core::Vault::create(TEST_PASSWORD).expect("create should succeed");
-        let mut app = SekretsApp {
-            screen: Some(Screen::Unlocked {
-                vault,
-                view: UnlockedView::Versions {
-                    versions: Vec::new(),
-                    selected_version: Some(1),
-                    version_password: TEST_PASSWORD.to_string(),
-                    error: None,
-                },
-                last_activity: Instant::now(),
-                clipboard_copied_at: None,
-            }),
-        };
-        let _ = app.update(Message::SwitchVersionCompleted(Ok(())));
-        assert!(matches!(
-            app.screen,
-            Some(Screen::Unlocked {
-                view: UnlockedView::List { .. },
-                ..
-            })
+        let mut app = unlocked_app_with_vault(vault);
+        let _ = app.update(Message::SearchChanged("git".to_string()));
+        let _ = app.update(Message::DeleteRequested(
+            "github".to_string(),
+            "alice".to_string(),
         ));
-    }
-
-    #[test]
-    fn should_lock_true_after_timeout_elapsed() {
-        let last_activity = Instant::now() - std::time::Duration::from_secs(301);
-        assert!(should_lock(
-            last_activity,
-            Instant::now(),
-            std::time::Duration::from_secs(300)
-        ));
-    }
-
-    #[test]
-    fn should_lock_false_before_timeout_elapsed() {
-        let last_activity = Instant::now();
-        assert!(!should_lock(
-            last_activity,
-            Instant::now(),
-            std::time::Duration::from_secs(300)
-        ));
-    }
-
-    #[test]
-    fn tick_locks_and_drops_vault_when_idle_timeout_elapsed() {
-        let vault = sekrets_core::Vault::create(TEST_PASSWORD).expect("create should succeed");
-        let path = sekrets_core::Vault::locate().expect("vault should exist");
-        let mut app = SekretsApp {
-            screen: Some(Screen::Unlocked {
-                vault,
-                view: UnlockedView::List {
-                    query: String::new(),
-                },
-                last_activity: Instant::now() - std::time::Duration::from_secs(301),
-                clipboard_copied_at: None,
-            }),
-        };
-        let _ = app.update(Message::Tick);
-        match &app.screen {
-            Some(Screen::Locked {
-                path: locked_path, ..
-            }) => assert_eq!(locked_path, &path),
-            _ => panic!("expected Locked screen after idle timeout"),
+        let messages = drive_task(app.update(Message::DeleteConfirmed));
+        for m in messages {
+            let _ = app.update(m);
         }
-    }
 
-    #[test]
-    fn tick_does_not_lock_when_recently_active() {
-        let vault = sekrets_core::Vault::create(TEST_PASSWORD).expect("create should succeed");
-        let mut app = SekretsApp {
-            screen: Some(Screen::Unlocked {
-                vault,
-                view: UnlockedView::List {
-                    query: String::new(),
-                },
-                last_activity: Instant::now(),
-                clipboard_copied_at: None,
-            }),
-        };
-        let _ = app.update(Message::Tick);
-        assert!(matches!(app.screen, Some(Screen::Unlocked { .. })));
-    }
-
-    // ---------------------------------------------------------------------------------
-    // Navigation escape hatches (Detail / Edit / ChangeMasterPassword / Versions)
-    // ---------------------------------------------------------------------------------
-
-    /// The per-test temp vault, created on first use and reopened afterwards (each test
-    /// runs on its own thread, and the test data directory is thread-local).
-    fn test_vault() -> Vault {
-        sekrets_core::Vault::create(TEST_PASSWORD)
-            .or_else(|_| sekrets_core::Vault::unlock(TEST_PASSWORD))
-            .expect("vault should be available")
-    }
-
-    fn unlocked_with(view: UnlockedView) -> SekretsApp {
-        let vault = test_vault();
-        SekretsApp {
-            screen: Some(Screen::Unlocked {
-                vault,
-                view,
-                last_activity: Instant::now(),
-                clipboard_copied_at: None,
-            }),
-        }
-    }
-
-    fn assert_on_list(app: &SekretsApp) {
-        assert!(matches!(
-            app.screen,
-            Some(Screen::Unlocked {
-                view: UnlockedView::List { .. },
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn navigate_to_list_escapes_the_detail_view() {
-        let mut app = unlocked_with(UnlockedView::Detail {
-            key: ("github".to_string(), "alice".to_string()),
-            revealed: false,
-        });
-        let _ = app.update(Message::NavigateToList);
-        assert_on_list(&app);
-    }
-
-    #[test]
-    fn navigate_to_list_escapes_the_edit_view_without_saving() {
-        let mut app = unlocked_with(UnlockedView::Edit {
-            key: None,
-            account: "github".to_string(),
-            username: "alice".to_string(),
-            password: "hunter2".to_string(),
-            error: None,
-        });
-        let _ = app.update(Message::NavigateToList);
-        assert_on_list(&app);
         match &app.screen {
-            Some(Screen::Unlocked { vault, .. }) => {
-                assert_eq!(vault.search("github").len(), 0, "cancel must not save");
+            Some(Screen::Unlocked {
+                vault,
+                view:
+                    UnlockedView::Browse {
+                        query, selected, ..
+                    },
+                ..
+            }) => {
+                assert_eq!(query, "git");
+                assert!(selected.is_none());
+                assert!(vault.get("github", "alice").is_none());
             }
-            _ => panic!("expected Unlocked screen"),
+            _ => panic!("expected Browse view"),
         }
     }
 
     #[test]
-    fn navigate_to_list_escapes_change_master_password_without_changing_it() {
+    fn change_mp_submitted_validation_and_async_completion() {
         let mut app = unlocked_with(UnlockedView::ChangeMasterPassword {
-            new: "a-new-password".to_string(),
-            confirm: "a-new-password".to_string(),
+            new: Zeroizing::new("new-pass".to_string()),
+            confirm: Zeroizing::new("mismatch".to_string()),
+            show_new: false,
+            show_confirm: false,
+            return_query: "q".to_string(),
+            return_filter: HealthFilter::All,
+            return_selected: None,
             error: None,
         });
-        let _ = app.update(Message::NavigateToList);
-        assert_on_list(&app);
-        assert!(
-            sekrets_core::Vault::unlock(TEST_PASSWORD).is_ok(),
-            "cancelling must leave the master password untouched"
-        );
-    }
+        let _ = app.update(Message::ChangeMpSubmitted);
+        assert!(matches!(
+            app.screen,
+            Some(Screen::Unlocked {
+                view: UnlockedView::ChangeMasterPassword {
+                    error: Some(VaultError::Validation(_)),
+                    ..
+                },
+                ..
+            })
+        ));
 
-    #[test]
-    fn navigate_to_list_escapes_the_versions_view_without_switching() {
-        let mut app = unlocked_with(UnlockedView::Versions {
-            versions: Vec::new(),
-            selected_version: None,
-            version_password: String::new(),
-            error: None,
-        });
-        let _ = app.update(Message::NavigateToList);
-        assert_on_list(&app);
-    }
-
-    #[test]
-    fn every_dead_end_view_renders_a_back_or_cancel_button() {
-        // The handler above is only reachable if the views actually offer the control;
-        // rendering each one proves the button-bearing arm is exercised.
-        for view in [
-            UnlockedView::Detail {
-                key: ("github".to_string(), "alice".to_string()),
-                revealed: false,
-            },
-            UnlockedView::Edit {
-                key: None,
-                account: String::new(),
-                username: String::new(),
-                password: String::new(),
-                error: None,
-            },
-            UnlockedView::ChangeMasterPassword {
-                new: String::new(),
-                confirm: String::new(),
-                error: None,
-            },
-            UnlockedView::Versions {
-                versions: Vec::new(),
-                selected_version: None,
-                version_password: String::new(),
-                error: None,
-            },
-        ] {
-            let app = unlocked_with(view);
-            let _ = app.view();
+        let _ = app.update(Message::ChangeMpNewChanged(
+            "brand-new-master-pw".to_string(),
+        ));
+        let _ = app.update(Message::ChangeMpConfirmChanged(
+            "brand-new-master-pw".to_string(),
+        ));
+        let messages = drive_task(app.update(Message::ChangeMpSubmitted));
+        for m in messages {
+            let _ = app.update(m);
         }
-    }
 
-    // ---------------------------------------------------------------------------------
-    // Clipboard auto-clear: never clobber a newer copy
-    // ---------------------------------------------------------------------------------
-
-    #[test]
-    fn copy_password_records_what_was_copied_for_the_later_read_back() {
-        let mut app = unlocked_with(UnlockedView::Detail {
-            key: ("github".to_string(), "alice".to_string()),
-            revealed: true,
-        });
-        let _ = app.update(Message::CopyPassword("s3cret".to_string()));
         match &app.screen {
             Some(Screen::Unlocked {
-                clipboard_copied_at: Some((_, copied)),
+                session_password,
+                view: UnlockedView::Browse { query, .. },
                 ..
-            }) => assert_eq!(copied, "s3cret"),
-            _ => panic!("expected the copied password to be recorded"),
+            }) => {
+                assert_eq!(query, "q");
+                assert_eq!(
+                    session_password.as_ref().map(|z| z.as_str()),
+                    Some("brand-new-master-pw")
+                );
+            }
+            _ => panic!("expected Browse view"),
+        }
+        assert!(Vault::unlock("brand-new-master-pw").is_ok());
+    }
+
+    #[test]
+    fn switch_version_requested_drives_task_to_restored_credentials() {
+        let mut vault = Vault::create(TEST_PASSWORD).unwrap();
+        vault.add("old-account", "alice", "hunter2").unwrap();
+        let path = Vault::locate().unwrap();
+        sekrets_core::secrets::version_manager::snapshot_current(&path).unwrap();
+        vault.delete("old-account", "alice").unwrap();
+
+        let mut app = unlocked_app_with_vault(vault);
+        let _ = app.update(Message::NavigateToVersions);
+        let _ = app.update(Message::VersionSelected(1));
+        let _ = app.update(Message::SwitchVersionPasswordChanged(
+            TEST_PASSWORD.to_string(),
+        ));
+
+        let messages = drive_task(app.update(Message::SwitchVersionRequested(1)));
+        assert!(matches!(
+            app.screen,
+            Some(Screen::Working {
+                op: WorkingKind::SwitchingVersion,
+                ..
+            })
+        ));
+        for m in messages {
+            let _ = app.update(m);
+        }
+
+        match &app.screen {
+            Some(Screen::Unlocked {
+                vault,
+                view: UnlockedView::Browse { .. },
+                ..
+            }) => assert!(vault.get("old-account", "alice").is_some()),
+            _ => panic!("expected Browse view with restored credential"),
         }
     }
 
     #[test]
-    fn tick_after_the_delay_reads_the_clipboard_instead_of_wiping_it() {
-        let vault = sekrets_core::Vault::create(TEST_PASSWORD).expect("create should succeed");
+    fn auto_lock_while_async_working_in_flight_drops_vault_on_completion() {
+        let vault = test_vault();
+        let path = Vault::locate().unwrap();
+        let mut app = SekretsApp {
+            screen: Some(Screen::Working {
+                vault_path: path,
+                session_password: Some(Zeroizing::new(TEST_PASSWORD.to_string())),
+                last_activity: Instant::now() - Duration::from_secs(301),
+                upgrade_banner_dismissed: false,
+                op: WorkingKind::SavingCredential,
+                view: Box::new(UnlockedView::Edit {
+                    key: None,
+                    account: "a".to_string(),
+                    username: "u".to_string(),
+                    password: Zeroizing::new("p".to_string()),
+                    show_password: false,
+                    generator: GeneratorOptions::default(),
+                    return_query: String::new(),
+                    return_filter: HealthFilter::All,
+                    return_selected: None,
+                    error: None,
+                }),
+            }),
+            ..Default::default()
+        };
+
+        let _ = app.update(Message::Tick);
+        assert!(matches!(app.screen, Some(Screen::Locked { .. })));
+
+        // When the in-flight operation returns `vault`, the app MUST stay Locked and drop `vault`.
+        let _ = app.update(Message::EditCompleted(
+            vault,
+            Ok(("a".to_string(), "u".to_string())),
+        ));
+        assert!(matches!(app.screen, Some(Screen::Locked { .. })));
+    }
+
+    // ---------------------------------------------------------------------------------
+    // LockNow, Clipboard survival across auto-lock, and Tick cadence
+    // ---------------------------------------------------------------------------------
+
+    #[test]
+    fn lock_now_transitions_to_locked_with_notice_and_preserves_clipboard_timer() {
+        let mut app = unlocked_with(browse_view(String::new(), HealthFilter::All, None));
+        let _ = app.update(Message::CopyPassword("s3cret".to_string()));
+        assert!(app.clipboard_copied_at.is_some());
+
+        let _ = app.update(Message::LockNow);
+        match &app.screen {
+            Some(Screen::Locked { notice, .. }) => assert!(notice.is_some()),
+            _ => panic!("expected Locked screen"),
+        }
+        assert!(
+            app.clipboard_copied_at.is_some(),
+            "clipboard timer must survive manual lock"
+        );
+        assert_eq!(app.tick_interval(), Some(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn clipboard_clear_survives_auto_lock_and_fires_on_locked_screen() {
+        let vault = test_vault();
+        let path = Vault::locate().unwrap();
         let mut app = SekretsApp {
             screen: Some(Screen::Unlocked {
                 vault,
-                view: UnlockedView::List {
-                    query: String::new(),
-                },
-                last_activity: Instant::now(),
-                clipboard_copied_at: Some((
-                    Instant::now() - std::time::Duration::from_secs(26),
-                    "s3cret".to_string(),
-                )),
+                vault_path: path,
+                session_password: Some(Zeroizing::new(TEST_PASSWORD.to_string())),
+                view: browse_view(String::new(), HealthFilter::All, None),
+                last_activity: Instant::now() - Duration::from_secs(301),
+                upgrade_banner_dismissed: false,
             }),
+            clipboard_copied_at: Some((
+                Instant::now() - Duration::from_secs(26),
+                Zeroizing::new("s3cret".to_string()),
+            )),
+            ..Default::default()
         };
 
-        let action = first_action(app.update(Message::Tick)).expect("expected a clipboard action");
+        let action = first_action(app.update(Message::Tick)).expect("expected clipboard read");
+        assert!(matches!(app.screen, Some(Screen::Locked { .. })));
+        assert!(matches!(
+            action,
+            Action::Clipboard(iced_runtime::clipboard::Action::Read { .. })
+        ));
+        assert!(app.clipboard_copied_at.is_none());
 
-        // A read, never an unconditional write: wiping here is what clobbered whatever the
-        // user copied after us.
-        assert!(
-            matches!(
-                action,
-                Action::Clipboard(iced_runtime::clipboard::Action::Read { .. })
-            ),
-            "expected a clipboard read-back, got a different action"
-        );
-
-        // The pending copy is consumed, so the read-back is issued exactly once.
-        match &app.screen {
-            Some(Screen::Unlocked {
-                clipboard_copied_at,
-                ..
-            }) => assert!(clipboard_copied_at.is_none()),
-            _ => panic!("expected Unlocked screen"),
-        }
-    }
-
-    #[test]
-    fn clipboard_is_wiped_when_it_still_holds_the_copied_password() {
-        let mut app = unlocked_with(UnlockedView::List {
-            query: String::new(),
-        });
-        let action = first_action(app.update(Message::ClipboardCheckedForClear {
+        let write_action = first_action(app.update(Message::ClipboardCheckedForClear {
             expected: "s3cret".to_string(),
             current: Some("s3cret".to_string()),
         }))
-        .expect("expected a clipboard write");
-
-        match action {
+        .expect("expected clipboard write on Locked screen");
+        match write_action {
             Action::Clipboard(iced_runtime::clipboard::Action::Write { contents, .. }) => {
                 assert_eq!(contents, "");
             }
-            _ => panic!("expected the clipboard to be wiped"),
+            _ => panic!("expected clipboard wipe"),
         }
     }
 
     #[test]
-    fn clipboard_is_left_alone_when_the_user_copied_something_else() {
-        let mut app = unlocked_with(UnlockedView::List {
-            query: String::new(),
-        });
-        let task = app.update(Message::ClipboardCheckedForClear {
-            expected: "s3cret".to_string(),
-            current: Some("a shopping list".to_string()),
-        });
-        assert!(
-            first_action(task).is_none(),
-            "must not touch a clipboard the user has since overwritten"
-        );
-    }
-
-    #[test]
-    fn clipboard_is_left_alone_when_it_is_empty() {
-        let mut app = unlocked_with(UnlockedView::List {
-            query: String::new(),
-        });
-        let task = app.update(Message::ClipboardCheckedForClear {
-            expected: "s3cret".to_string(),
-            current: None,
-        });
-        assert!(first_action(task).is_none());
-    }
-
-    #[test]
-    fn clipboard_check_does_not_count_as_activity_for_auto_lock() {
-        let vault = sekrets_core::Vault::create(TEST_PASSWORD).expect("create should succeed");
-        let idle_since = Instant::now() - std::time::Duration::from_secs(299);
+    fn clipboard_is_left_alone_when_overwritten_or_empty_and_does_not_reset_activity() {
+        let vault = test_vault();
+        let idle_since = Instant::now() - Duration::from_secs(299);
         let mut app = SekretsApp {
             screen: Some(Screen::Unlocked {
                 vault,
-                view: UnlockedView::List {
-                    query: String::new(),
-                },
+                vault_path: Vault::locate().unwrap(),
+                session_password: Some(Zeroizing::new(TEST_PASSWORD.to_string())),
+                view: browse_view(String::new(), HealthFilter::All, None),
                 last_activity: idle_since,
-                clipboard_copied_at: None,
+                upgrade_banner_dismissed: false,
             }),
+            ..Default::default()
         };
-        let _ = app.update(Message::ClipboardCheckedForClear {
+
+        let task1 = app.update(Message::ClipboardCheckedForClear {
+            expected: "s3cret".to_string(),
+            current: Some("user-copied-something-else".to_string()),
+        });
+        assert!(first_action(task1).is_none());
+
+        let task2 = app.update(Message::ClipboardCheckedForClear {
             expected: "s3cret".to_string(),
             current: None,
         });
+        assert!(first_action(task2).is_none());
+
         match &app.screen {
             Some(Screen::Unlocked { last_activity, .. }) => {
-                assert_eq!(*last_activity, idle_since, "timer must not be reset");
+                assert_eq!(*last_activity, idle_since);
             }
-            _ => panic!("expected Unlocked screen"),
+            _ => panic!("expected Unlocked"),
         }
     }
 
-    // ---------------------------------------------------------------------------------
-    // Versions view
-    // ---------------------------------------------------------------------------------
-
     #[test]
-    fn versions_view_renders_the_modified_time_next_to_each_version() {
-        let mut vault = sekrets_core::Vault::create(TEST_PASSWORD).expect("create should succeed");
-        vault
-            .add("github", "alice", "hunter2")
-            .expect("add should succeed");
-        let path = sekrets_core::Vault::locate().expect("vault should exist");
-        sekrets_core::secrets::version_manager::snapshot_current(&path)
-            .expect("snapshot should succeed");
+    fn tick_interval_tracks_countdown_and_session_state() {
+        let mut app = unlocked_with(browse_view(String::new(), HealthFilter::All, None));
+        assert_eq!(app.tick_interval(), Some(Duration::from_secs(5)));
 
-        let versions = vault.list_versions().expect("list_versions should succeed");
-        assert_eq!(versions.len(), 1);
-        // Version numbers shift on rotation, so the timestamp is the only stable label.
-        let label = versions[0].format_modified_local();
-        assert!(!label.is_empty());
-        assert!(
-            label.contains('-'),
-            "expected a formatted date, got {label}"
-        );
+        app.clipboard_copied_at = Some((Instant::now(), Zeroizing::new("pw".to_string())));
+        assert_eq!(app.tick_interval(), Some(Duration::from_secs(1)));
 
-        let app = SekretsApp {
-            screen: Some(Screen::Unlocked {
-                vault,
-                view: UnlockedView::Versions {
-                    versions,
-                    selected_version: None,
-                    version_password: String::new(),
-                    error: None,
-                },
-                last_activity: Instant::now(),
-                clipboard_copied_at: None,
-            }),
-        };
-        let _ = app.view();
+        let _ = app.update(Message::LockNow);
+        assert_eq!(app.tick_interval(), Some(Duration::from_secs(1)));
+
+        app.clipboard_copied_at = None;
+        app.toast = None;
+        assert_eq!(app.tick_interval(), None);
     }
 
     // ---------------------------------------------------------------------------------
-    // Real async round-trips: these drive the returned `iced::Task` to completion.
+    // .enc Import Flows (Pre-Unlock and Unlocked Merge / Replace)
     // ---------------------------------------------------------------------------------
 
     #[test]
-    fn unlock_submitted_drives_the_task_to_a_real_unlock_completed_ok() {
-        sekrets_core::Vault::create(TEST_PASSWORD).expect("create should succeed");
-        let mut app = SekretsApp {
-            screen: Some(Screen::Locked {
-                path: sekrets_core::Vault::locate().expect("vault should exist"),
-                password: TEST_PASSWORD.to_string(),
-                error: None,
-                unlocking: false,
-            }),
-        };
+    fn import_before_unlock_imports_v1_enc_file_and_unlocks_credentials() {
+        let dir = TempTestDir::new("import_v1");
+        let external_v1 = dir.path().join("legacy-backup.enc");
+        sekrets_core::encryption::encryptor::encrypt_v1_for_test(
+            "github - username: alice, password: old-v1-password",
+            "import-pw",
+            &external_v1,
+        )
+        .unwrap();
 
-        let messages = drive_task(app.update(Message::UnlockSubmitted));
-
-        assert_eq!(
-            messages.len(),
-            1,
-            "the async leg must actually produce a message"
-        );
-        assert!(matches!(messages[0], Message::UnlockCompleted(Ok(_))));
-
-        // And feeding the produced message back must land the app in the unlocked state.
-        for message in messages {
-            let _ = app.update(message);
-        }
-        assert!(matches!(app.screen, Some(Screen::Unlocked { .. })));
-    }
-
-    #[test]
-    fn unlock_submitted_with_a_wrong_password_drives_to_a_real_error() {
-        sekrets_core::Vault::create(TEST_PASSWORD).expect("create should succeed");
-        let mut app = SekretsApp {
-            screen: Some(Screen::Locked {
-                path: sekrets_core::Vault::locate().expect("vault should exist"),
-                password: "definitely-not-it".to_string(),
-                error: None,
-                unlocking: false,
-            }),
-        };
-
-        let messages = drive_task(app.update(Message::UnlockSubmitted));
-
-        assert_eq!(messages.len(), 1);
-        assert!(matches!(
-            messages[0],
-            Message::UnlockCompleted(Err(sekrets_core::VaultError::WrongPassword))
-        ));
-    }
-
-    #[test]
-    fn create_submitted_drives_the_task_to_a_real_create_completed() {
         let mut app = SekretsApp {
             screen: Some(Screen::NoVaultFound {
-                path: std::path::PathBuf::from("/tmp/sekrets.enc"),
-                password: TEST_PASSWORD.to_string(),
-                confirm: TEST_PASSWORD.to_string(),
+                path: default_vault_path(),
+                password: Zeroizing::new(String::new()),
+                confirm: Zeroizing::new(String::new()),
+                show_password: false,
+                show_confirm: false,
                 error: None,
                 creating: false,
             }),
+            ..Default::default()
         };
 
-        let messages = drive_task(app.update(Message::CreateSubmitted));
+        let _ = app.update(Message::NavigateToImportBeforeUnlock);
+        let _ = app.update(Message::ImportFilePicked(Some(external_v1)));
+        let _ = app.update(Message::ImportPasswordChanged("import-pw".to_string()));
 
-        assert_eq!(messages.len(), 1);
-        assert!(matches!(messages[0], Message::CreateCompleted(Ok(_))));
+        let task1 = app.update(Message::ImportSubmitted);
+        let task2 = app.update(Message::ImportSubmitted);
+        assert!(first_action(task2).is_none(), "double submit guard");
 
-        for message in messages {
-            let _ = app.update(message);
+        for m in drive_task(task1) {
+            let _ = app.update(m);
         }
-        assert!(matches!(app.screen, Some(Screen::Unlocked { .. })));
-    }
 
-    #[test]
-    fn migrate_accepted_drives_the_task_to_a_real_migrate_completed() {
-        sekrets_core::encryption::encryptor::encrypt_text(
-            "github - username: foo, password: bar",
-            TEST_PASSWORD,
-        )
-        .expect("encrypt_text should succeed");
-        let vault = sekrets_core::Vault::unlock(TEST_PASSWORD).expect("unlock should succeed");
-        assert!(vault.needs_migration());
-
-        let mut app = SekretsApp {
-            screen: Some(Screen::MigrationPrompt {
-                vault,
-                last_activity: Instant::now(),
-            }),
-        };
-
-        let messages = drive_task(app.update(Message::MigrateAccepted));
-
-        assert_eq!(messages.len(), 1);
-        assert!(matches!(messages[0], Message::MigrateCompleted(_, Ok(()))));
-
-        for message in messages {
-            let _ = app.update(message);
-        }
-        match &app.screen {
-            Some(Screen::Unlocked { vault, .. }) => assert!(!vault.needs_migration()),
-            _ => panic!("expected Unlocked screen after a completed migration"),
-        }
-    }
-
-    #[test]
-    fn switch_version_requested_drives_the_task_to_a_real_switch_version_completed() {
-        let mut vault = sekrets_core::Vault::create(TEST_PASSWORD).expect("create should succeed");
-        vault
-            .add("old-account", "alice", "hunter2")
-            .expect("add should succeed");
-        let path = sekrets_core::Vault::locate().expect("vault should exist");
-        sekrets_core::secrets::version_manager::snapshot_current(&path)
-            .expect("snapshot should succeed");
-        vault
-            .delete("old-account", "alice")
-            .expect("delete should succeed");
-
-        let versions = vault.list_versions().expect("list_versions should succeed");
-        let mut app = SekretsApp {
-            screen: Some(Screen::Unlocked {
-                vault,
-                view: UnlockedView::Versions {
-                    versions,
-                    selected_version: None,
-                    version_password: TEST_PASSWORD.to_string(),
-                    error: None,
-                },
-                last_activity: Instant::now(),
-                clipboard_copied_at: None,
-            }),
-        };
-
-        let messages = drive_task(app.update(Message::SwitchVersionRequested(1)));
-
-        assert_eq!(messages.len(), 1);
-        assert!(matches!(
-            messages[0],
-            Message::SwitchVersionCompleted(Ok(()))
-        ));
-
-        for message in messages {
-            let _ = app.update(message);
-        }
         match &app.screen {
             Some(Screen::Unlocked {
-                view: UnlockedView::List { .. },
                 vault,
+                session_password,
+                view: UnlockedView::Browse { .. },
                 ..
-            }) => assert_eq!(vault.search("old-account").len(), 1),
-            _ => panic!("expected List view with the restored credential"),
+            }) => {
+                assert_eq!(vault.format(), VaultFormat::V2QuantumHardened);
+                assert_eq!(
+                    vault.get("github", "alice").unwrap().password,
+                    "old-v1-password"
+                );
+                assert_eq!(
+                    session_password.as_ref().map(|z| z.as_str()),
+                    Some("import-pw")
+                );
+                assert!(app.toast.is_some());
+            }
+            _ => panic!("expected Unlocked Browse after import"),
+        }
+    }
+
+    #[test]
+    fn import_before_unlock_wrong_password_shows_error_and_allows_cancel() {
+        let dir = TempTestDir::new("import_err");
+        let external = dir.path().join("ext.enc");
+        sekrets_core::encryption::encryptor::encrypt_text_to_path(
+            "github - username: a, password: b",
+            "correct-pw",
+            &external,
+        )
+        .unwrap();
+
+        let mut app = SekretsApp {
+            screen: Some(Screen::Locked {
+                path: PathBuf::from("/tmp/sekrets.enc"),
+                password: Zeroizing::new(String::new()),
+                show_password: false,
+                error: None,
+                notice: None,
+                unlocking: false,
+            }),
+            ..Default::default()
+        };
+        let _ = app.update(Message::NavigateToImportBeforeUnlock);
+        let _ = app.update(Message::ImportPathChanged(external.display().to_string()));
+        let _ = app.update(Message::ImportPasswordChanged("wrong-pw".to_string()));
+
+        for m in drive_task(app.update(Message::ImportSubmitted)) {
+            let _ = app.update(m);
+        }
+
+        assert!(matches!(
+            app.screen,
+            Some(Screen::ImportBeforeUnlock {
+                error: Some(_),
+                importing: false,
+                ..
+            })
+        ));
+
+        let _ = app.update(Message::ImportCancelled);
+        assert!(matches!(app.screen, Some(Screen::Locked { .. })));
+    }
+
+    #[test]
+    fn import_unlocked_merge_and_replace_modes() {
+        let dir = TempTestDir::new("import_modes");
+        let ext_path = dir.path().join("other.enc");
+        sekrets_core::encryption::encryptor::encrypt_text_to_path(
+            "github - username: alice, password: from-import\nstripe - username: dev, password: stripe-pw",
+            "ext-pw",
+            &ext_path,
+        )
+        .unwrap();
+
+        let mut vault = Vault::create(TEST_PASSWORD).unwrap();
+        vault.add("github", "alice", "existing-pw").unwrap();
+
+        let mut app = unlocked_app_with_vault(vault);
+        let _ = app.update(Message::NavigateToImport);
+        let _ = app.update(Message::ImportUseCurrentPasswordToggled(false));
+        let _ = app.update(Message::ImportPathChanged(ext_path.display().to_string()));
+        let _ = app.update(Message::ImportPasswordChanged("ext-pw".to_string()));
+        let _ = app.update(Message::ImportModeSelected(ImportMode::Merge));
+
+        for m in drive_task(app.update(Message::ImportSubmitted)) {
+            let _ = app.update(m);
+        }
+
+        match &app.screen {
+            Some(Screen::Unlocked { vault, .. }) => {
+                assert_eq!(
+                    vault.get("github", "alice").unwrap().password,
+                    "existing-pw"
+                );
+                assert_eq!(vault.get("stripe", "dev").unwrap().password, "stripe-pw");
+            }
+            _ => panic!("expected Unlocked Browse after merge"),
+        }
+
+        // Now test Replace mode using current master password on a file encrypted with TEST_PASSWORD
+        let same_pw_path = dir.path().join("replace.enc");
+        sekrets_core::encryption::encryptor::encrypt_text_to_path(
+            "only-new - username: root, password: replaced-pw",
+            TEST_PASSWORD,
+            &same_pw_path,
+        )
+        .unwrap();
+
+        let _ = app.update(Message::NavigateToImport);
+        let _ = app.update(Message::ImportPathChanged(
+            same_pw_path.display().to_string(),
+        ));
+        let _ = app.update(Message::ImportModeSelected(ImportMode::Replace));
+
+        for m in drive_task(app.update(Message::ImportSubmitted)) {
+            let _ = app.update(m);
+        }
+
+        match &app.screen {
+            Some(Screen::Unlocked { vault, .. }) => {
+                assert!(vault.get("github", "alice").is_none());
+                assert_eq!(
+                    vault.get("only-new", "root").unwrap().password,
+                    "replaced-pw"
+                );
+                assert!(!vault.list_versions().unwrap().is_empty());
+            }
+            _ => panic!("expected Unlocked Browse after replace"),
+        }
+    }
+
+    // ---------------------------------------------------------------------------------
+    // View rendering smoke tests & Executor sanity
+    // ---------------------------------------------------------------------------------
+
+    #[test]
+    fn every_view_renders_cleanly_in_both_dark_and_light_themes() {
+        let mut vault = Vault::create(TEST_PASSWORD).unwrap();
+        vault.add("github", "alice", "v1").unwrap();
+        vault.update("github", "alice", "v2").unwrap();
+        let path = Vault::locate().unwrap();
+        sekrets_core::secrets::version_manager::snapshot_current(&path).unwrap();
+        let versions = vault.list_versions().unwrap();
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            for view in [
+                browse_view(
+                    String::new(),
+                    HealthFilter::All,
+                    Some(("github".to_string(), "alice".to_string())),
+                ),
+                browse_view(String::new(), HealthFilter::All, None),
+                UnlockedView::Edit {
+                    key: None,
+                    account: "a".to_string(),
+                    username: "u".to_string(),
+                    password: Zeroizing::new("pw".to_string()),
+                    show_password: true,
+                    generator: GeneratorOptions::default(),
+                    return_query: String::new(),
+                    return_filter: HealthFilter::All,
+                    return_selected: None,
+                    error: None,
+                },
+                UnlockedView::DeleteConfirm {
+                    key: ("github".to_string(), "alice".to_string()),
+                    return_query: String::new(),
+                    return_filter: HealthFilter::All,
+                    error: None,
+                },
+                UnlockedView::ChangeMasterPassword {
+                    new: Zeroizing::new("abc".to_string()),
+                    confirm: Zeroizing::new("abc".to_string()),
+                    show_new: false,
+                    show_confirm: true,
+                    return_query: String::new(),
+                    return_filter: HealthFilter::All,
+                    return_selected: None,
+                    error: None,
+                },
+                UnlockedView::Versions {
+                    versions: versions.clone(),
+                    selected_version: Some(1),
+                    version_password: Zeroizing::new(String::new()),
+                    show_password: false,
+                    return_query: String::new(),
+                    return_filter: HealthFilter::All,
+                    return_selected: None,
+                    error: None,
+                },
+                UnlockedView::Import {
+                    source_path: "/tmp/a.enc".to_string(),
+                    password: Zeroizing::new(String::new()),
+                    show_password: false,
+                    use_current_password: true,
+                    mode: ImportMode::Merge,
+                    return_query: String::new(),
+                    return_filter: HealthFilter::All,
+                    return_selected: None,
+                    error: None,
+                },
+            ] {
+                let app = SekretsApp {
+                    screen: Some(Screen::Unlocked {
+                        vault: vault.clone(),
+                        vault_path: path.clone(),
+                        session_password: Some(Zeroizing::new(TEST_PASSWORD.to_string())),
+                        view,
+                        last_activity: Instant::now(),
+                        upgrade_banner_dismissed: false,
+                    }),
+                    theme_mode: mode,
+                    clipboard_copied_at: Some((Instant::now(), Zeroizing::new("pw".to_string()))),
+                    toast: Some(("Copied".to_string(), Instant::now())),
+                };
+                let _ = app.view();
+            }
         }
     }
 
     #[test]
     fn the_configured_iced_executor_actually_runs_spawned_futures() {
-        // Direct regression test for the H1 bug: without `iced`'s "tokio" feature,
-        // `iced_futures` silently selects its "null" backend, whose `spawn` is a no-op —
-        // so every `Task::perform` future was dropped and no async work in the app ever
-        // completed. `drive_task` above polls streams itself and cannot see this; only
-        // asking the executor the app is actually built with to run something can.
         use iced::executor::{Default as DefaultExecutor, Executor};
 
-        // Explicit trait dispatch: the default backend is a bare `tokio::runtime::Runtime`
-        // with inherent `new`/`spawn` of its own, and the null backend's *trait* `spawn` is
-        // the no-op that caused the bug, so the test has to go through the trait.
         let executor = <DefaultExecutor as Executor>::new()
             .expect("the default executor must be constructible");
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -2650,7 +4065,7 @@ mod tests {
 
         assert_eq!(
             receiver
-                .recv_timeout(std::time::Duration::from_secs(10))
+                .recv_timeout(Duration::from_secs(10))
                 .expect("the executor must actually run spawned futures"),
             42
         );
@@ -2658,12 +4073,152 @@ mod tests {
 
     #[test]
     fn located_task_from_startup_drives_to_a_real_located_message() {
-        sekrets_core::Vault::create(TEST_PASSWORD).expect("create should succeed");
-        let task = Task::perform(async { sekrets_core::Vault::locate() }, Message::Located);
-
+        Vault::create(TEST_PASSWORD).expect("create should succeed");
+        let task = run_blocking(Vault::locate, Message::Located);
         let messages = drive_task(task);
-
         assert_eq!(messages.len(), 1);
         assert!(matches!(messages[0], Message::Located(Some(_))));
+    }
+
+    #[test]
+    fn rename_without_password_change_preserves_history_without_duplicating() {
+        let mut vault = Vault::create(TEST_PASSWORD).unwrap();
+        vault.add("github", "alice", "v1-pass").unwrap();
+        vault.update("github", "alice", "v2-pass").unwrap();
+
+        let mut app = unlocked_app_with_vault(vault);
+        let _ = app.update(Message::NavigateToEdit(
+            "github".to_string(),
+            "alice".to_string(),
+        ));
+        let _ = app.update(Message::EditAccountChanged("github-work".to_string()));
+        for m in drive_task(app.update(Message::EditSubmitted)) {
+            let _ = app.update(m);
+        }
+
+        match &app.screen {
+            Some(Screen::Unlocked { vault, .. }) => {
+                let cred = vault.get("github-work", "alice").unwrap();
+                assert_eq!(cred.password, "v2-pass");
+                assert_eq!(cred.history.len(), 1);
+                assert_eq!(cred.history[0].password, "v1-pass");
+            }
+            _ => panic!("expected Unlocked Browse"),
+        }
+    }
+
+    #[test]
+    fn lock_now_during_working_in_flight_drops_vault_on_completion() {
+        let vault = test_vault();
+        let path = Vault::locate().unwrap();
+        let mut app = SekretsApp {
+            screen: Some(Screen::Working {
+                vault_path: path,
+                session_password: Some(Zeroizing::new(TEST_PASSWORD.to_string())),
+                last_activity: Instant::now(),
+                upgrade_banner_dismissed: false,
+                op: WorkingKind::DeletingCredential,
+                view: Box::new(UnlockedView::DeleteConfirm {
+                    key: ("a".to_string(), "u".to_string()),
+                    return_query: String::new(),
+                    return_filter: HealthFilter::All,
+                    error: None,
+                }),
+            }),
+            ..Default::default()
+        };
+
+        let _ = app.update(Message::LockNow);
+        assert!(matches!(app.screen, Some(Screen::Locked { .. })));
+
+        let _ = app.update(Message::DeleteCompleted(vault, Ok(())));
+        assert!(matches!(app.screen, Some(Screen::Locked { .. })));
+    }
+
+    #[test]
+    fn delete_cancelled_restores_query_and_selection() {
+        let mut vault = Vault::create(TEST_PASSWORD).unwrap();
+        vault.add("github", "alice", "pw").unwrap();
+
+        let mut app = unlocked_app_with_vault(vault);
+        let _ = app.update(Message::SearchChanged("git".to_string()));
+        let _ = app.update(Message::DeleteRequested(
+            "github".to_string(),
+            "alice".to_string(),
+        ));
+        let _ = app.update(Message::DeleteCancelled);
+
+        match &app.screen {
+            Some(Screen::Unlocked {
+                vault,
+                view:
+                    UnlockedView::Browse {
+                        query, selected, ..
+                    },
+                ..
+            }) => {
+                assert_eq!(query, "git");
+                assert_eq!(selected, &Some(("github".to_string(), "alice".to_string())));
+                assert!(vault.get("github", "alice").is_some());
+            }
+            _ => panic!("expected Browse view"),
+        }
+    }
+
+    #[test]
+    fn auth_and_transitional_screens_render_in_dark_and_light_and_window_icon_valid() {
+        assert!(crate::icons::window_icon().is_some());
+        let vault = test_vault();
+        let path = Vault::locate().unwrap();
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            for screen in [
+                Screen::Locating,
+                Screen::NoVaultFound {
+                    path: path.clone(),
+                    password: Zeroizing::new("Abc123!".to_string()),
+                    confirm: Zeroizing::new("Abc123!".to_string()),
+                    show_password: false,
+                    show_confirm: true,
+                    error: Some("Sample error".to_string()),
+                    creating: false,
+                },
+                Screen::Locked {
+                    path: path.clone(),
+                    password: Zeroizing::new("pw".to_string()),
+                    show_password: false,
+                    error: Some(VaultError::WrongPassword),
+                    notice: Some("Vault auto-locked.".to_string()),
+                    unlocking: false,
+                },
+                Screen::ImportBeforeUnlock {
+                    return_to_existing_vault: true,
+                    vault_path: path.clone(),
+                    source_path: "/tmp/old.enc".to_string(),
+                    password: Zeroizing::new(String::new()),
+                    show_password: false,
+                    error: None,
+                    importing: false,
+                },
+                Screen::MigrationPrompt {
+                    vault: vault.clone(),
+                    vault_path: path.clone(),
+                    session_password: None,
+                    last_activity: Instant::now(),
+                },
+                Screen::Migrating {
+                    vault_path: path.clone(),
+                    session_password: None,
+                    last_activity: Instant::now(),
+                },
+            ] {
+                let app = SekretsApp {
+                    screen: Some(screen),
+                    theme_mode: mode,
+                    ..Default::default()
+                };
+                let _ = app.view();
+            }
+        }
     }
 }
