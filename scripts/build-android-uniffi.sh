@@ -116,6 +116,7 @@ if ! NDK_HOME=$(resolve_ndk_home); then
     exit 1
 fi
 export ANDROID_NDK_HOME="$NDK_HOME"
+export ANDROID_NDK_ROOT="$NDK_HOME"
 echo "Using ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
 
 rust_target_for_abi() {
@@ -154,11 +155,11 @@ IFS=','
 for abi in $ABIS; do
     echo "Building sekrets-ffi for Android ABI '$abi' (API $PLATFORM, $PROFILE)..."
     if [ "$PROFILE" = "release" ]; then
-        cargo ndk -t "$abi" -p "$PLATFORM" -o "$JNI_LIBS_DIR" \
-            build --manifest-path "$ROOT_DIR/Cargo.toml" -p sekrets-ffi --release
+        cargo ndk -t "$abi" --platform "$PLATFORM" -o "$JNI_LIBS_DIR" \
+            build --locked --manifest-path "$ROOT_DIR/Cargo.toml" --package sekrets-ffi --release
     else
-        cargo ndk -t "$abi" -p "$PLATFORM" -o "$JNI_LIBS_DIR" \
-            build --manifest-path "$ROOT_DIR/Cargo.toml" -p sekrets-ffi
+        cargo ndk -t "$abi" --platform "$PLATFORM" -o "$JNI_LIBS_DIR" \
+            build --locked --manifest-path "$ROOT_DIR/Cargo.toml" --package sekrets-ffi
     fi
 done
 IFS=$OLD_IFS
@@ -185,11 +186,11 @@ if [ "$SKIP_KOTLIN" -eq 0 ]; then
     rm -rf "$JAVA_OUT_DIR/uniffi"
     mkdir -p "$JAVA_OUT_DIR"
 
-    if ! cargo run --manifest-path "$ROOT_DIR/Cargo.toml" -p sekrets-ffi --features bindgen-cli --bin uniffi-bindgen -- \
+    if ! cargo run --locked --manifest-path "$ROOT_DIR/Cargo.toml" -p sekrets-ffi --features bindgen-cli --bin uniffi-bindgen -- \
         generate --library "$SAMPLE_LIB" --language kotlin --out-dir "$JAVA_OUT_DIR"
     then
         echo "Note: Retrying uniffi-bindgen against unstripped host debug library..." >&2
-        cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p sekrets-ffi --lib
+        cargo build --locked --manifest-path "$ROOT_DIR/Cargo.toml" -p sekrets-ffi --lib
         TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT_DIR/target}"
         HOST_LIB=""
         for candidate in \
@@ -206,7 +207,7 @@ if [ "$SKIP_KOTLIN" -eq 0 ]; then
             echo "Error: Failed to locate unstripped host sekrets-ffi library for uniffi-bindgen." >&2
             exit 1
         fi
-        cargo run --manifest-path "$ROOT_DIR/Cargo.toml" -p sekrets-ffi --features bindgen-cli --bin uniffi-bindgen -- \
+        cargo run --locked --manifest-path "$ROOT_DIR/Cargo.toml" -p sekrets-ffi --features bindgen-cli --bin uniffi-bindgen -- \
             generate --library "$HOST_LIB" --language kotlin --out-dir "$JAVA_OUT_DIR"
     fi
 

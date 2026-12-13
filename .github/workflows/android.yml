@@ -54,6 +54,7 @@ jobs:
             "platforms;android-36" \
             "build-tools;35.0.0"
           echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=${SDK_ROOT}/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
 
       - name: Install Rust & Android Targets
         uses: dtolnay/rust-toolchain@stable
