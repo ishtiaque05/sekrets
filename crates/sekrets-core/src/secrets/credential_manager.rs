@@ -1,7 +1,10 @@
-use chrono::Utc;
+use std::collections::BTreeSet;
+use std::fmt;
+
+use zeroize::Zeroize;
 
 use crate::{
-    encryption::{self, decryptor, encryptor},
+    encryption::{self, decryptor, encryptor, format::VaultFormat},
     helpers::directories::get_encrypted_file_path,
     secrets::{
         credential_file_parser::{CredentialFileParser, CredentialHashMap},
@@ -10,37 +13,59 @@ use crate::{
     types::{CredentialError, FileError},
 };
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CredentialManager {
     master_password: String,
     pub credentials: CredentialHashMap,
     pub needs_migration: bool,
+    pub format: VaultFormat,
+}
+
+impl fmt::Debug for CredentialManager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CredentialManager")
+            .field("master_password", &"[REDACTED]")
+            .field("credentials_count", &self.credentials.len())
+            .field("needs_migration", &self.needs_migration)
+            .field("format", &self.format)
+            .finish()
+    }
+}
+
+impl Drop for CredentialManager {
+    fn drop(&mut self) {
+        self.master_password.zeroize();
+    }
 }
 
 impl CredentialManager {
+    pub fn from_parts(
+        master_password: String,
+        credentials: CredentialHashMap,
+        needs_migration: bool,
+        format: VaultFormat,
+    ) -> Self {
+        Self {
+            master_password,
+            credentials,
+            needs_migration,
+            format,
+        }
+    }
+
     pub fn new(master_password: String) -> Result<Self, FileError> {
-        let encrypted_filepath = get_encrypted_file_path(encryption::encryptor::ENCRYPTED_FILENAME)
-            .to_string_lossy()
-            .to_string();
-        let decrypted_data = decryptor::decrypt_file(&encrypted_filepath, &master_password)?;
+        let encrypted_filepath = get_encrypted_file_path(encryption::encryptor::ENCRYPTED_FILENAME);
+        let (decrypted_data, format) =
+            decryptor::decrypt_file_with_format(&encrypted_filepath, &master_password)?;
         let parser = CredentialFileParser::new(decrypted_data);
         let needs_migration = parser.is_legacy_format();
-        let mut credentials = parser.get_all_credentials();
-
-        // If legacy format, stamp credentials with current time
-        if needs_migration {
-            let now = Utc::now().to_rfc3339();
-            for cred in credentials.values_mut() {
-                if cred.ts.is_empty() {
-                    cred.ts = now.clone();
-                }
-            }
-        }
+        let credentials = parser.parse_all()?;
 
         Ok(Self {
             master_password,
             credentials,
             needs_migration,
+            format,
         })
     }
 
@@ -65,11 +90,12 @@ impl CredentialManager {
             }
         }
 
-        let matching_credentials: Vec<Credential> = self
+        let needle = account.to_lowercase();
+        let mut matching_credentials: Vec<Credential> = self
             .credentials
             .iter()
             .filter_map(|((acct, _), credential)| {
-                if acct.to_lowercase().contains(&account.to_lowercase()) {
+                if acct.to_lowercase().contains(&needle) {
                     Some(credential.clone())
                 } else {
                     None
@@ -81,38 +107,51 @@ impl CredentialManager {
             return Err(CredentialError::AccountNotFound(account));
         }
 
+        matching_credentials.sort_by(|a, b| {
+            a.account
+                .to_lowercase()
+                .cmp(&b.account.to_lowercase())
+                .then_with(|| a.username.to_lowercase().cmp(&b.username.to_lowercase()))
+        });
+
         Ok(matching_credentials)
     }
 
     pub fn find_all_by_account(&self, account: &str) -> Vec<String> {
-        self.credentials
+        let needle = account.to_lowercase();
+        let unique: BTreeSet<String> = self
+            .credentials
             .keys()
             .filter_map(|(a, _)| {
-                if a.to_lowercase().contains(&account.to_lowercase()) {
+                if a.to_lowercase().contains(&needle) {
                     Some(a.to_string())
                 } else {
                     None
                 }
             })
-            .collect()
+            .collect();
+        unique.into_iter().collect()
     }
 
     pub fn save_credentials(&self) -> Result<(), FileError> {
-        let updated_data = CredentialFileParser::serialize_to_jsonl(&self.credentials);
+        let updated_data = CredentialFileParser::try_serialize_to_jsonl(&self.credentials)?;
         encryptor::encrypt_text(&updated_data, &self.master_password)?;
         Ok(())
     }
 
-    /// Perform migration: snapshot old file as v1, save in new JSONL format.
-    pub fn migrate(&self) -> Result<(), FileError> {
+    /// Perform migration: snapshot old file as backup version, save in new JSONL/v2 format.
+    pub fn migrate(&self) -> Result<Option<usize>, FileError> {
         use crate::secrets::version_manager;
 
         let current_path = get_encrypted_file_path(encryption::encryptor::ENCRYPTED_FILENAME);
-        if current_path.exists() {
-            version_manager::snapshot_current(&current_path)?;
-        }
+        let slot = if current_path.exists() {
+            Some(version_manager::snapshot_current(&current_path)?)
+        } else {
+            None
+        };
 
-        self.save_credentials()
+        self.save_credentials()?;
+        Ok(slot)
     }
 
     pub fn master_password(&self) -> &str {
@@ -120,6 +159,7 @@ impl CredentialManager {
     }
 
     pub fn set_master_password(&mut self, new_password: String) {
+        self.master_password.zeroize();
         self.master_password = new_password;
     }
 }

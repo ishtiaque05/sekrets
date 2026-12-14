@@ -70,3 +70,30 @@ fn test_get_version_path() {
     let path = get_version_file_path(3);
     assert!(path.to_str().unwrap().contains("sekrets.v3.enc"));
 }
+
+#[googletest::test]
+fn test_snapshot_compacts_gaps_chronologically() {
+    let versions_dir = get_versions_path();
+    let _ = fs::remove_dir_all(&versions_dir);
+    fs::create_dir_all(&versions_dir).unwrap();
+    let source = versions_dir.parent().unwrap().join("test_source_gap.enc");
+
+    fs::write(versions_dir.join("sekrets.v1.enc"), "oldest").unwrap();
+    fs::write(versions_dir.join("sekrets.v3.enc"), "middle").unwrap();
+    fs::write(&source, "newest").unwrap();
+
+    let slot = snapshot_current(&source).unwrap();
+    expect_that!(slot, eq(3));
+    expect_that!(
+        fs::read_to_string(versions_dir.join("sekrets.v1.enc")).unwrap(),
+        eq("oldest")
+    );
+    expect_that!(
+        fs::read_to_string(versions_dir.join("sekrets.v2.enc")).unwrap(),
+        eq("middle")
+    );
+    expect_that!(
+        fs::read_to_string(versions_dir.join("sekrets.v3.enc")).unwrap(),
+        eq("newest")
+    );
+}

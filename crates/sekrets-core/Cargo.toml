@@ -7,11 +7,17 @@ authors = ["Syed Ishtiaque Ahmad <ishtiaque05@gmail.com>"]
 description = "Core encryption and credential-storage logic for sekrets"
 
 [features]
-test-utils = ["dep:tempfile"]
+test-utils = []
 
 [dependencies]
-aes-gcm = "0.10"
-argon2 = "0.5"
+aes-gcm = { version = "0.10", features = ["zeroize"] }
+argon2 = { version = "0.5", features = ["zeroize"] }
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+hmac = "0.12"
+sha2 = "0.10"
+subtle = "2.5"
+zeroize = "1.8"
 rand = "0.8.5"
 thiserror = "2.0.11"
 serde = { version = "1.0", features = ["derive"] }
@@ -19,8 +25,7 @@ serde_json = "1.0"
 chrono = { version = "0.4", features = ["serde"] }
 zxcvbn = "2.2"
 dirs = "5.0"
-tempfile = { version = "3.5", optional = true }
+tempfile = "3.5"
 
 [dev-dependencies]
 googletest = "0.13"
-tempfile = "3.5"

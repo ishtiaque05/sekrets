@@ -10,20 +10,24 @@ pub enum FileError {
     InvalidNonceSize(String),
     #[error("Failed to write to file: {0}")]
     FileWriteError(String),
-    #[error("Failed to read to file: {0}")]
+    #[error("Failed to read file: {0}")]
     FileReadError(String),
-    #[error("Failed to read to file: {0}")]
+    #[error("Encryption error: {0}")]
     EncryptionError(String),
+    #[error("Authentication failed: {0}")]
+    AuthenticationFailed(String),
     #[error("Failed to generate key: {0}")]
     KeyGenerationError(String),
     #[error("Invalid Ciphertext: {0}")]
     InvalidCiphertext(String),
     #[error("Decryption Error: {0}")]
     DecryptionError(String),
+    #[error("Unsupported vault format version {0}")]
+    UnsupportedFormatVersion(u8),
     /// Structural damage to the sekrets file that is detectable *without* a correct key —
-    /// e.g. a salt line that isn't valid base64, or a body too short to even contain the
-    /// AEAD tag. Unlike an authentication-tag mismatch, these are unambiguously NOT
-    /// "wrong password" conditions, so they must not be reported as one.
+    /// e.g. a salt line that isn't valid base64, malformed v2 header, or a body too short
+    /// to contain the authentication tag. Unlike an authentication-tag mismatch, these
+    /// are unambiguously NOT "wrong password" conditions, so they must not be reported as one.
     #[error("Corrupt sekrets file: {0}")]
     CorruptFile(String),
 }

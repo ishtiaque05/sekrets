@@ -6,6 +6,7 @@ pub mod export;
 pub mod find;
 pub mod generate;
 pub mod import;
+pub mod migrate;
 pub mod self_update;
 pub mod update;
 pub mod util;
@@ -30,7 +31,8 @@ pub fn handle_command(cmd: Commands) -> Result<()> {
         Commands::Generate { generate_flag } => generate::generate_strong_password(generate_flag),
         Commands::Find { account } => find::account(account),
         Commands::Export { output } => export::handle_export(&output),
-        Commands::Import { file } => import::handle_import(&file),
+        Commands::Import { file, merge } => import::handle_import(&file, merge),
+        Commands::Migrate { file } => migrate::handle_migrate(file.as_deref()),
         Commands::Version { list, switch } => version::handle_version(list, switch),
     }
 }

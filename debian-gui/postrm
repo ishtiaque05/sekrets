@@ -1,18 +1,12 @@
 #!/bin/sh
 set -e
 
-echo "Sekrets GUI: Running post-removal cleanup..."
-
 case "$1" in
     remove|purge)
-        if [ -n "$SUDO_USER" ]; then
-            USER="$SUDO_USER"
-        else
-            USER=$(whoami | awk '{print $1}' 2>/dev/null || echo "$USER")
-        fi
-
-        echo "Note: sekrets-gui shares its data with the sekrets CLI package."
-        echo "Data directory cleanup is handled by the sekrets (CLI) package's own postrm."
+        update-desktop-database -q /usr/share/applications >/dev/null 2>&1 || true
+        gtk-update-icon-cache -q -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
+        echo "Sekrets GUI: Your encrypted vault under ~/.local/share/sekrets and configuration under ~/.config/sekrets are preserved."
+        echo "If you want to remove them, please delete those directories manually."
         ;;
 esac
 

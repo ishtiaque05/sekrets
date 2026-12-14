@@ -1,0 +1,8 @@
+Sekrets.xcodeproj/
+Frameworks/SekretsFFI.xcframework/
+Packages/SekretsFFI/Sources/sekrets_ffi.swift
+.build/
+.swiftpm/
+DerivedData/
+*.xcuserstate
+*.xcworkspace/

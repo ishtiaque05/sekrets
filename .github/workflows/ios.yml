@@ -1,0 +1,84 @@
+name: iOS
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+  pull_request:
+    paths:
+      - "mobile/ios/**"
+      - "crates/sekrets-ffi/**"
+      - "scripts/build-ios-xcframework.sh"
+      - ".github/workflows/ios.yml"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ios-build:
+    name: Build SekretsFFI XCFramework & iOS App
+    runs-on: macos-15
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust (Stable with iOS Targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios, aarch64-apple-ios-sim, x86_64-apple-ios
+
+      - name: Cache Cargo Dependencies & Target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ios-cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ios-cargo-${{ runner.os }}-
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+
+      - name: Build SekretsFFI.xcframework & UniFFI Swift Bindings
+        run: ./scripts/build-ios-xcframework.sh --require-x86_64-sim
+
+      - name: Validate Swift Package Manifest
+        working-directory: mobile/ios
+        run: swift package dump-package >/dev/null
+
+      - name: Generate Sekrets.xcodeproj
+        working-directory: mobile/ios
+        run: xcodegen generate
+
+      - name: Build Generic iOS (Unsigned Release)
+        run: |
+          xcodebuild \
+            -project mobile/ios/Sekrets.xcodeproj \
+            -scheme SekretsApp \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Build iOS Simulator (Unsigned Debug)
+        run: |
+          xcodebuild \
+            -project mobile/ios/Sekrets.xcodeproj \
+            -scheme SekretsApp \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build

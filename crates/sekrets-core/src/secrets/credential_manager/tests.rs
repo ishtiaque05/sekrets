@@ -3,7 +3,6 @@ use crate::encryption::{decryptor::decrypt_file, encryptor::ENCRYPTED_FILENAME};
 use crate::tests::helpers::{make_encrypted_file, make_encrypted_jsonl_file, TEST_PASSWORD};
 use crate::{helpers::directories::get_encrypted_file_path, secrets::credentials::Credential};
 use googletest::prelude::*;
-use serde_json;
 use std::collections::HashMap;
 
 fn mock_credential(account: &str, username: &str, password: &str) -> Credential {
@@ -20,6 +19,7 @@ fn test_find_creds_success() {
         master_password: "test".to_string(),
         credentials: HashMap::new(),
         needs_migration: false,
+        format: VaultFormat::V2QuantumHardened,
     };
 
     manager.credentials.insert(
@@ -39,6 +39,7 @@ fn test_find_creds_not_found() {
         master_password: "test".to_string(),
         credentials: HashMap::new(),
         needs_migration: false,
+        format: VaultFormat::V2QuantumHardened,
     };
 
     let cred = manager.find_creds("nonexistent_account", "nonexistent_user");
@@ -48,16 +49,15 @@ fn test_find_creds_not_found() {
 
 #[googletest::test]
 fn test_save_credentials() {
-    let mut manager = CredentialManager {
+    let manager = CredentialManager {
         master_password: "foo".to_string(),
-        credentials: HashMap::new(),
+        credentials: HashMap::from([(
+            ("account1".to_string(), "username1".to_string()),
+            mock_credential("account1", "username1", "password1"),
+        )]),
         needs_migration: false,
+        format: VaultFormat::V2QuantumHardened,
     };
-
-    manager.credentials.insert(
-        ("account1".to_string(), "username1".to_string()),
-        mock_credential("account1", "username1", "password1"),
-    );
 
     let result = manager.save_credentials();
 
@@ -77,25 +77,23 @@ fn test_save_credentials() {
 
 #[googletest::test]
 fn test_save_credentials_jsonl_format() {
-    let mut manager = CredentialManager {
+    let manager = CredentialManager {
         master_password: "foo".to_string(),
-        credentials: HashMap::new(),
+        credentials: HashMap::from([(
+            ("github".to_string(), "user1".to_string()),
+            Credential::new(
+                "github".to_string(),
+                "user1".to_string(),
+                "pass1".to_string(),
+            ),
+        )]),
         needs_migration: false,
+        format: VaultFormat::V2QuantumHardened,
     };
-
-    manager.credentials.insert(
-        ("github".to_string(), "user1".to_string()),
-        Credential::new(
-            "github".to_string(),
-            "user1".to_string(),
-            "pass1".to_string(),
-        ),
-    );
 
     let result = manager.save_credentials();
     expect_pred!(result.is_ok());
 
-    // Decrypt and verify it's JSONL format
     let data = decrypt_file(
         get_encrypted_file_path(ENCRYPTED_FILENAME)
             .to_str()
@@ -104,10 +102,8 @@ fn test_save_credentials_jsonl_format() {
     )
     .unwrap();
 
-    // Should start with '{' (JSONL format)
     expect_that!(data.trim().starts_with('{'), eq(true));
 
-    // Should parse back correctly
     let parsed: serde_json::Value = serde_json::from_str(data.trim()).unwrap();
     expect_that!(parsed["account"].as_str().unwrap(), eq("github"));
     expect_that!(parsed["username"].as_str().unwrap(), eq("user1"));
@@ -129,6 +125,7 @@ fn find_credentials() {
             ),
         ]),
         needs_migration: false,
+        format: VaultFormat::V2QuantumHardened,
     };
 
     expect_that!(
@@ -293,4 +290,17 @@ fn test_loading_jsonl_format_no_migration() {
 
     expect_that!(manager.credentials.len(), eq(1));
     expect_that!(manager.needs_migration, eq(false));
+}
+
+#[googletest::test]
+fn test_debug_redacts_master_password() {
+    let manager = CredentialManager {
+        master_password: "super-secret-master-pw".to_string(),
+        credentials: HashMap::new(),
+        needs_migration: false,
+        format: VaultFormat::V2QuantumHardened,
+    };
+    let rendered = format!("{:?}", manager);
+    expect_that!(rendered, not(contains_substring("super-secret-master-pw")));
+    expect_that!(rendered, contains_substring("[REDACTED]"));
 }

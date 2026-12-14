@@ -13,9 +13,12 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  setup:
-    name: Install Rust
+  parallel-tasks:
+    name: Check ${{ matrix.task }}
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        task: [fmt, clippy, test, build]
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
@@ -25,20 +28,42 @@ jobs:
         with:
           components: rustfmt, clippy
 
-  parallel-tasks:
-    name: Check ${{ matrix.task }} 
-    runs-on: ubuntu-latest
-    needs: setup
-    strategy:
-      matrix:
-        task: [fmt, clippy, build]
+      - name: Cache Cargo Dependencies & Build Artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ matrix.task }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ matrix.task }}-
+            cargo-${{ runner.os }}-
+
+      - name: Run Task
+        run: |
+          if [ "${{ matrix.task }}" = "fmt" ]; then
+            cargo fmt --all -- --check
+          elif [ "${{ matrix.task }}" = "clippy" ]; then
+            cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+          elif [ "${{ matrix.task }}" = "test" ]; then
+            cargo test --workspace --locked -- --test-threads=4
+          elif [ "${{ matrix.task }}" = "build" ]; then
+            cargo build --release --workspace --locked
+          fi
+
+  macos-check:
+    name: macOS Test & Release Build
+    runs-on: macos-15
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      # Step 1: Restore Cache BEFORE Running Any Task
-      - name: Restore Cargo Cache
-        uses: actions/cache@v3
+      - name: Install Rust (Stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo Dependencies & Build Artifacts
+        uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
@@ -48,37 +73,24 @@ jobs:
           restore-keys: |
             cargo-${{ runner.os }}-
 
-      # Step 2: Run The Task (Will Fetch/Compile Missing Dependencies)
-      - name: Run Task
-        run: |
-          if [ "${{ matrix.task }}" = "fmt" ]; then
-            cargo fmt --all -- --check
-          elif [ "${{ matrix.task }}" = "clippy" ]; then
-            make clippy
-          elif [ "${{ matrix.task }}" = "build" ]; then
-            cargo build --verbose
-          fi
+      - name: Run Workspace Tests
+        run: cargo test --workspace --locked -- --test-threads=4
 
-      # Step 3: Cache the Updated Dependencies & Build Artifacts
-      - name: Cache Updated Cargo Dependencies
-        uses: actions/cache@v3
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+      - name: Build Release Workspace
+        run: cargo build --release --workspace --locked
 
   install-tarpaulin:
     name: Install `cargo-tarpaulin`
     runs-on: ubuntu-latest
-    needs: setup
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Restore Cargo Bin Cache
-        uses: actions/cache@v3
+      - name: Install Rust (Stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo Bin
+        uses: actions/cache@v4
         with:
           path: ~/.cargo/bin
           key: cargo-bin-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
@@ -87,15 +99,9 @@ jobs:
 
       - name: Install `cargo-tarpaulin`
         run: |
-          if ! command -v cargo-tarpaulin &> /dev/null; then
+          if ! command -v cargo-tarpaulin >/dev/null 2>&1; then
             cargo install cargo-tarpaulin --locked
           fi
-
-      - name: Cache Installed Cargo Binaries
-        uses: actions/cache@v3
-        with:
-          path: ~/.cargo/bin
-          key: cargo-bin-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
 
   test-coverage:
     name: Run Test Coverage
@@ -105,21 +111,23 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      # Restore Cargo Dependencies & Build Cache (Fix!)
-      - name: Restore Cargo Dependencies Cache
-        uses: actions/cache@v3
+      - name: Install Rust (Stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo Dependencies & Build Artifacts
+        uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          key: cargo-${{ runner.os }}-cov-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
+            cargo-${{ runner.os }}-cov-
             cargo-${{ runner.os }}-
 
-      # Restore Cargo Bin Cache (for cargo-tarpaulin)
-      - name: Restore Cargo Bin Cache
-        uses: actions/cache@v3
+      - name: Cache Cargo Bin
+        uses: actions/cache@v4
         with:
           path: ~/.cargo/bin
           key: cargo-bin-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
@@ -127,12 +135,12 @@ jobs:
             cargo-bin-${{ runner.os }}-
 
       - name: Run Test Coverage
-        run: | 
+        run: |
           echo "Checking tarpaulin installation..."
           cargo tarpaulin --version
 
           echo "Running test coverage..."
-          cargo tarpaulin --tests --all-targets --out xml -- --test-threads=4 --nocapture
+          cargo tarpaulin --workspace --tests --all-targets --locked --out xml -- --test-threads=4 --nocapture
 
       - name: Rename Coverage Report
         run: mv cobertura.xml coverage.xml
@@ -154,7 +162,7 @@ jobs:
           name: coverage-report
 
       - name: Upload Coverage to Codecov
-        uses: codecov/codecov-action@v3
+        uses: codecov/codecov-action@v4
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: coverage.xml

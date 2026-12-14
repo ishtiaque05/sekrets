@@ -20,7 +20,7 @@ fn test_detect_jsonl_format() {
 #[googletest::test]
 fn test_parse_legacy_format() {
     let data = "account - username: user1, password: pass1\n\
-                account - username: user2, password: pass2\n\
+                account - username: user2, password: p@ss, with, commas\n\
                 account3 - username: user3, password: pass3"
         .to_string();
 
@@ -33,7 +33,7 @@ fn test_parse_legacy_format() {
         .unwrap();
     expect_that!(val.account, eq("account"));
     expect_that!(val.username, eq("user2"));
-    expect_that!(val.password, eq("pass2"));
+    expect_that!(val.password, eq("p@ss, with, commas"));
 }
 
 #[googletest::test]
@@ -43,7 +43,7 @@ fn test_parse_jsonl_format() {
     let data = format!("{}\n{}", line1, line2);
 
     let parser = CredentialFileParser::new(data);
-    let result = parser.get_all_credentials();
+    let result = parser.parse_all().unwrap();
 
     expect_that!(result.len(), eq(2));
 
@@ -63,6 +63,16 @@ fn test_parse_jsonl_format() {
 }
 
 #[googletest::test]
+fn test_parse_all_rejects_corrupt_jsonl_line() {
+    let valid = r#"{"account":"github","username":"foo","password":"bar","ts":"2026-03-31T10:00:00Z","history":[]}"#;
+    let broken = r#"{"account":"broken","missing_fields":true}"#;
+    let parser = CredentialFileParser::new(format!("{}\n{}", valid, broken));
+
+    let result = parser.parse_all();
+    expect_that!(result, err(matches_pattern!(FileError::CorruptFile(_))));
+}
+
+#[googletest::test]
 fn test_parse_legacy_format_failure_wrong_format() {
     let data = "account: username: user1 password: pass1\n".to_string();
     let parser = CredentialFileParser::new(data);
@@ -72,22 +82,26 @@ fn test_parse_legacy_format_failure_wrong_format() {
 }
 
 #[googletest::test]
-fn test_serialize_credentials_to_jsonl() {
+fn test_serialize_credentials_to_jsonl_is_deterministic() {
     let mut creds: CredentialHashMap = HashMap::new();
     creds.insert(
-        ("github".to_string(), "foo".to_string()),
-        Credential::new("github".to_string(), "foo".to_string(), "bar".to_string()),
+        ("z-site".to_string(), "bob".to_string()),
+        Credential::new("z-site".to_string(), "bob".to_string(), "p1".to_string()),
+    );
+    creds.insert(
+        ("alpha".to_string(), "alice".to_string()),
+        Credential::new("alpha".to_string(), "alice".to_string(), "p2".to_string()),
     );
 
     let jsonl = CredentialFileParser::serialize_to_jsonl(&creds);
     let lines: Vec<&str> = jsonl.lines().collect();
 
-    expect_that!(lines.len(), eq(1));
+    expect_that!(lines.len(), eq(2));
 
-    // Verify it's valid JSON and round-trips
-    let parsed: Credential = serde_json::from_str(lines[0]).unwrap();
-    expect_that!(parsed.account, eq("github"));
-    expect_that!(parsed.password, eq("bar"));
+    let first: Credential = serde_json::from_str(lines[0]).unwrap();
+    let second: Credential = serde_json::from_str(lines[1]).unwrap();
+    expect_that!(first.account, eq("alpha"));
+    expect_that!(second.account, eq("z-site"));
 }
 
 #[googletest::test]

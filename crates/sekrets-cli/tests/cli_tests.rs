@@ -41,6 +41,8 @@ impl TestEnv {
     fn run(&self, args: &[&str]) -> assert_cmd::Command {
         let mut cmd = Command::cargo_bin("sekrets").unwrap();
         cmd.env("SEKRETS_TEST_DIR", self.path_str())
+            .env("XDG_CONFIG_HOME", self.dir.path().join("xdg_config"))
+            .env("XDG_DATA_HOME", self.dir.path().join("xdg_data"))
             .env("TEST_MODE", "1")
             .args(args);
         cmd
@@ -219,4 +221,118 @@ fn test_history_flag() {
         .success()
         .stdout(predicates::str::contains("histuser"))
         .stdout(predicates::str::contains("v1:"));
+}
+
+#[googletest::test]
+fn test_cli_flag_conflicts() {
+    let env = TestEnv::new();
+
+    env.run(&["--update", "find", "-a", "github"])
+        .assert()
+        .failure();
+
+    env.run(&["version", "--list", "--switch", "1"])
+        .assert()
+        .failure();
+}
+
+#[googletest::test]
+fn test_version_list_badge_and_switch_restores_previous_vault() {
+    let env = TestEnv::new();
+
+    let first = env.create_plaintext_file("firstacct - username: u1, password: p1");
+    env.run(&["encrypt", "-f", first.to_str().unwrap()])
+        .assert()
+        .success();
+
+    let second = env.create_plaintext_file("secondacct - username: u2, password: p2");
+    env.run(&["encrypt", "-f", second.to_str().unwrap()])
+        .assert()
+        .success();
+
+    env.run(&["version", "--list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("v1"))
+        .stdout(predicate::str::contains("[v2]"));
+
+    env.run(&["version", "--switch", "1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Switched to version v1"));
+
+    env.run(&["decrypt", "-a", "firstacct"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Account: firstacct - Username: u1, Password: p1",
+        ));
+
+    env.run(&["version", "--switch", "1"])
+        .env("USER_TEST_PASS", "wrong-password")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Incorrect master password"));
+}
+
+#[googletest::test]
+fn test_import_v1_vault_and_corrupt_error_reporting() {
+    let env = TestEnv::new();
+
+    let v1_path = env.path().join("legacy_v1.enc");
+    sekrets_core::encryption::encryptor::encrypt_v1_for_test(
+        "legacyacct - username: v1user, password: v1secret",
+        "foo",
+        &v1_path,
+    )
+    .expect("create v1 vault");
+
+    env.run(&["import", "-f", v1_path.to_str().unwrap()])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Import successful!"))
+        .stdout(predicate::str::contains("v1"));
+
+    env.run(&["decrypt", "-a", "legacyacct"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Account: legacyacct - Username: v1user, Password: v1secret",
+        ));
+
+    // Wrong password surfaces Incorrect master password.
+    env.run(&["import", "-f", v1_path.to_str().unwrap()])
+        .env("USER_TEST_PASS", "wrong-password")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Incorrect master password"));
+
+    // Corrupt file surfaces corrupt message instead of claiming wrong password.
+    let corrupt_path = env.path().join("corrupt.enc");
+    fs::write(&corrupt_path, b"not-a-valid-sekrets-file").unwrap();
+    env.run(&["import", "-f", corrupt_path.to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("corrupt"))
+        .stderr(predicate::str::contains("Wrong password").not());
+}
+
+#[cfg(unix)]
+#[googletest::test]
+fn test_export_sets_0600_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TestEnv::new();
+    let initial = env.create_plaintext_file("github - username: foo, password: bar");
+    env.run(&["encrypt", "-f", initial.to_str().unwrap()])
+        .assert()
+        .success();
+
+    let out_path = env.path().join("exported.txt");
+    env.run(&["export", "-o", out_path.to_str().unwrap()])
+        .assert()
+        .success();
+
+    let mode = fs::metadata(&out_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
 }
